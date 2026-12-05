@@ -1,0 +1,34 @@
+[project]
+name = "tradingagents"
+version = "0.0.0"
+description = "24/7 autonomous crypto trading system (Brain / Reflex / deterministic engine). Paper-only until operator approval."
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "pydantic>=2.12,<2.13",
+    "typesafe-sdk==0.7.6",
+    "websockets>=16.0",
+    "httpx>=0.28",
+    "numpy>=2.2",
+    "truststore>=0.10",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0",
+    "pytest-asyncio>=1.4",
+    "hypothesis>=6.100",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra --strict-markers"
+markers = [
+    "live: calls real external APIs (Jev); opt-in with TA_RUN_LIVE=1",
+    "contract: tests of specs/schemas.py contracts (expected GREEN at Gate 3)",
+]
