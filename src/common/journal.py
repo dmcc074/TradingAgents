@@ -77,8 +77,11 @@ def iso(ts: datetime) -> str:
 
 
 class Journal:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, readonly: bool = False) -> None:
+        """``readonly=True`` (review loop, reports): opened with SQLite ``mode=ro``: no DDL, no pragmas, and any
+        write raises. It never creates a missing journal."""
         self.path = Path(path)
+        self.readonly = readonly
         self._db: sqlite3.Connection | None = None
 
     # ------------------------------------------------------------------ lifecycle
@@ -87,6 +90,12 @@ class Journal:
 
     def start_sync(self) -> None:
         if self._db is not None:
+            return
+        if self.readonly:
+            if not self.path.is_file():
+                raise FileNotFoundError(f"journal not found: {self.path}")
+            self._db = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True,
+                                       check_same_thread=False, isolation_level=None)
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)

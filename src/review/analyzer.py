@@ -33,7 +33,7 @@ class SessionReport:
 def analyze_day(journal_path: Path, day: date) -> SessionReport:
     start = datetime(day.year, day.month, day.day, tzinfo=UTC)
     a, b = iso(start), iso(start + timedelta(days=1))
-    j = Journal(journal_path)
+    j = Journal(journal_path, readonly=True)
     j.start_sync()
     try:
         snaps = j.rows("SELECT COUNT(*) FROM envelopes WHERE as_of_ts >= ? AND as_of_ts < ?", (a, b))[0][0]

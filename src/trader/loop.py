@@ -8,6 +8,7 @@ only from bars that have already closed) feed the nightly Brier/calibration revi
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -128,6 +129,11 @@ class DecisionPipeline:
         self.degraded_reasons: set[str] = set()
         # Restart state (02 §7.1): saved after fills, ladder changes and every bar close (off in offline replay).
         self.persist_state = persist_state
+        # Serialises everything that reads the portfolio to size or changes positions: authorize → execute → fill
+        # sync, ladder/kill-switch flattens and time stops. Without it, two symbols deciding concurrently (feed loop
+        # + heartbeat) size against a portfolio missing the other's fill and breach the gross cap once the adapter
+        # yields (any network adapter). Reflex calls stay OUTSIDE the lock, so risk ticks never wait on Jev.
+        self._order_lock = asyncio.Lock()
         self._last_persist: datetime | None = None
 
     def persist(self) -> None:
@@ -236,22 +242,30 @@ class DecisionPipeline:
             self.journal.record_ladder_event(now, prev.value, self.risk.dd.tier.value, view.equity, self.risk.dd.hwm,
                                              self.risk.daily.day_start_equity)
         await self._apply(actions)
+        await self.check_kill_switch()
         if (self.risk.dd.tier is not prev or self.risk.daily.halted_until() != prev_halt
                 or (self.risk.dd.hwm != prev_hwm
                     and (self._last_persist is None or (now - self._last_persist).total_seconds() >= 5))):
             self.persist()                                   # ladder changes at once; HWM-only at most every 5 s
         if self.mode.mode is Mode.PAUSED_DAILY and self.risk.daily.halted_until() is None:
             self.resume("daily loss pause released at 00:00 UTC")
+
+    async def check_kill_switch(self) -> None:
+        """Flatten + HALTED once the kill-switch file exists. Called on every risk tick AND by the 1 s heartbeat,
+        so a flat trader also halts within about a second (not only at the next bar close)."""
         if self.kill_switch.is_tripped() and self.mode.mode is not Mode.HALTED:
-            await self.orders.flatten_all("kill switch tripped")
-            await self._sync_fills()
+            async with self._order_lock:
+                await self.orders.flatten_all("kill switch tripped")
+                await self._sync_fills()
             self.mode.try_transition(Mode.HALTED, "kill switch tripped")
+            self.persist()
 
     async def _apply(self, actions: Sequence[RiskAction]) -> None:
         for a in actions:
             if isinstance(a, FlattenAll):
-                await self.orders.flatten_all(a.reason)
-                await self._sync_fills()
+                async with self._order_lock:
+                    await self.orders.flatten_all(a.reason)
+                    await self._sync_fills()
             elif isinstance(a, TripKillSwitch):
                 self.kill_switch.trip(a.reason)
             elif isinstance(a, EnterMode):
@@ -281,8 +295,11 @@ class DecisionPipeline:
         tr = self.open_trades.get(symbol)
         pos = self.portfolio.view().position(symbol)
         if tr is not None and pos is not None and now >= tr.time_stop_ts:
-            await self.orders.exit_position(pos, "time stop", tag="timestop")
-            await self._sync_fills()
+            async with self._order_lock:
+                pos = self.portfolio.view().position(symbol)            # re-read under the lock
+                if pos is not None:
+                    await self.orders.exit_position(pos, "time stop", tag="timestop")
+                    await self._sync_fills()
 
     def _resolve_labels(self, symbol: str) -> None:
         st = self.syms[symbol]
@@ -372,6 +389,11 @@ class DecisionPipeline:
             self._consecutive_fallbacks = 0
             if "reflex" in self.degraded_reasons:
                 self.clear_degraded("reflex", "Reflex healthy again")
+        async with self._order_lock:
+            await self._authorize_and_execute(decision, env)
+
+    async def _authorize_and_execute(self, decision: ReflexDecision, env: SnapshotEnvelope) -> None:
+        symbol = env.symbol
         st = self.syms[symbol]
         book = self.exchange.top(symbol) or st.fe.top.latest()
         if book is None:

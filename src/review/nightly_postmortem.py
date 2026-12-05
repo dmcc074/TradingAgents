@@ -5,6 +5,12 @@ Reads the trader's journal (never writes to it), then:
 2. Fits an isotonic calibration map (pooled + per regime with enough data) → a CalibrationArtifact CANDIDATE.
 3. Proposes risk-threshold changes (confidence gate) from realised expectancy, validated against the locked
    RiskLimits validators.
+
+Overfitting guards (Phase 5): labels overlap (a decision every 5 min, a 1 h bracket horizon), so every statistic that
+drives a proposal uses INDEPENDENT outcomes (one per symbol per horizon). Both proposals are judged OUT OF SAMPLE on a
+chronological holdout (the last 30 %): a calibration map is promotable only if it beats the raw probabilities there,
+and a confidence gate is proposed only if its training lower confidence bound on mean R is > 0 AND the holdout
+confirms a positive mean R.
 4. Writes everything to candidates/ (proposals) and reports/ (markdown) through guarded, create-only writers.
 
 It NEVER modifies config/ or any live artefact. Promotion is manual: run the regression suite, then the operator
@@ -25,7 +31,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from specs.schemas import QUESTION_SET_VERSION, CalibrationArtifact, Regime, RiskLimits
+from specs.schemas import DECISION_INTERVAL_S, QUESTION_SET_VERSION, CalibrationArtifact, Regime, RiskLimits, StrategyConfig
 from src.common.config import project_root
 from src.common.journal import Journal, iso
 from src.review.analyzer import analyze_day
@@ -38,6 +44,11 @@ JEV_ORIGIN = "shadow:jev"
 MIN_REGIME_N = 50                 # [DEFAULT] per-regime map only with at least this many outcomes
 MIN_THRESHOLD_N = 30              # [DEFAULT] evidence needed before proposing a confidence gate
 GATE_GRID = (0.80, 0.82, 0.84, 0.86, 0.88, 0.90, 0.92, 0.94)
+LABEL_HORIZON_S = StrategyConfig().horizon_bars * DECISION_INTERVAL_S   # bracket labels overlap within this
+HOLDOUT_FRAC = 0.30               # chronological out-of-sample tail
+MIN_HOLDOUT_N = 50                # [DEFAULT] independent holdout outcomes needed to judge a calibration map
+MIN_HOLDOUT_THRESHOLD_N = 15      # [DEFAULT] independent holdout outcomes needed to confirm a gate
+LCB_Z = 2.0                       # training lower confidence bound: mean R − z·SE
 
 
 @dataclass(frozen=True)
@@ -50,6 +61,7 @@ class Outcome:
     r_multiple: float
     origin: str
     confidence: float | None
+    symbol: str = ""
 
 
 @dataclass(frozen=True)
@@ -65,16 +77,47 @@ class NightlyResult:
 
 
 def _load(journal_path: Path, start: datetime, end: datetime) -> list[Outcome]:
-    j = Journal(journal_path)
+    j = Journal(journal_path, readonly=True)
     j.start_sync()
     try:
         rows = j.rows(
-            "SELECT o.decision_id, o.as_of_ts, o.p_dir, o.regime, o.label, o.r_multiple, o.origin, d.confidence "
+            "SELECT o.decision_id, o.as_of_ts, o.p_dir, o.regime, o.label, o.r_multiple, o.origin, d.confidence, "
+            "o.symbol "
             "FROM outcomes o LEFT JOIN decisions d ON d.decision_id = o.decision_id "
             "WHERE o.as_of_ts >= ? AND o.as_of_ts < ? ORDER BY o.as_of_ts, o.decision_id", (iso(start), iso(end)))
     finally:
         j.close_sync()
     return [Outcome(*r) for r in rows]
+
+
+def independent(outcomes: list[Outcome], horizon_s: int = LABEL_HORIZON_S) -> list[Outcome]:
+    """Keep one outcome per symbol per label horizon (chronological), so no two kept labels share price path."""
+    kept: list[Outcome] = []
+    last: dict[str, datetime] = {}
+    for o in sorted(outcomes, key=lambda o: (o.as_of_ts, o.symbol, o.decision_id)):
+        ts = datetime.fromisoformat(o.as_of_ts)
+        prev = last.get(o.symbol)
+        if prev is None or (ts - prev).total_seconds() >= horizon_s:
+            kept.append(o)
+            last[o.symbol] = ts
+    return kept
+
+
+def _split(outcomes: list[Outcome]) -> tuple[list[Outcome], list[Outcome]]:
+    """Chronological train / holdout split (no shuffling: the holdout is strictly later)."""
+    ordered = sorted(outcomes, key=lambda o: (o.as_of_ts, o.symbol, o.decision_id))
+    cut = int(round(len(ordered) * (1 - HOLDOUT_FRAC)))
+    return ordered[:cut], ordered[cut:]
+
+
+def _r_stats(sub: list[Outcome]) -> dict:
+    if not sub:
+        return {"n": 0, "mean_r": None, "lcb_r": None, "win_rate": None}
+    rs = [o.r_multiple for o in sub]
+    mean = statistics.fmean(rs)
+    se = statistics.stdev(rs) / len(rs) ** 0.5 if len(rs) >= 2 else float("inf")
+    return {"n": len(rs), "mean_r": round(mean, 4), "lcb_r": round(mean - LCB_Z * se, 4) if se != float("inf") else None,
+            "win_rate": round(statistics.fmean(o.label for o in sub), 4)}
 
 
 def _calibration(jev: list[Outcome], model_id: str, start: datetime, end: datetime, now: datetime,
@@ -94,36 +137,59 @@ def _calibration(jev: list[Outcome], model_id: str, start: datetime, end: dateti
                               fit_window_start=start, fit_window_end=end, n_total=len(jev), n_by_regime=n_by_regime,
                               x_knots=list(pooled.xs), y_knots=list(pooled.ys), by_regime=by_regime)
     fitted = [pooled(o.p_dir) for o in jev]
+    indep = independent(jev)
+    train, hold = _split(jev)
+    hold_ind = independent(hold)
+    raw_h = cal_h = None
+    if train and hold_ind:
+        m_train = fit_isotonic([o.p_dir for o in train], [o.label for o in train])
+        raw_h = round(brier_score([o.p_dir for o in hold_ind], [o.label for o in hold_ind]), 6)
+        cal_h = round(brier_score([m_train(o.p_dir) for o in hold_ind], [o.label for o in hold_ind]), 6)
+    eligible = (len(indep) >= limits.calibration_min_n and len(hold_ind) >= MIN_HOLDOUT_N
+                and raw_h is not None and cal_h is not None and cal_h < raw_h)
     meta = {
         "n_total": len(jev),
-        "eligible_for_promotion": len(jev) >= limits.calibration_min_n,
+        "n_independent": len(indep),
+        "n_holdout_independent": len(hold_ind),
+        "eligible_for_promotion": eligible,
         "min_n_required": limits.calibration_min_n,
         "brier_raw": round(brier_score([o.p_dir for o in jev], [o.label for o in jev]), 6),
         "brier_calibrated_in_sample": round(brier_score(fitted, [o.label for o in jev]), 6),
-        "note": "in-sample figure is optimistic; judge the map on the NEXT window before promoting",
+        "brier_raw_holdout": raw_h,
+        "brier_calibrated_holdout": cal_h,
+        "note": ("eligibility needs ≥ min_n INDEPENDENT outcomes (one per symbol per horizon) and a map fitted on the "
+                 "first 70 % that beats the raw probabilities on the last 30 %; the candidate is refitted on the full "
+                 "window. The in-sample Brier is optimistic and is not used for eligibility."),
     }
     return art, meta
 
 
 def _threshold_proposal(jev: list[Outcome], limits: RiskLimits) -> dict:
     current = limits.model_dump(mode="json")
+    train, hold = _split(independent(jev))
     evidence = []
     chosen = None
     for t in GATE_GRID:
-        sub = [o for o in jev if o.confidence is not None and o.confidence > t]
-        mean_r = statistics.fmean(o.r_multiple for o in sub) if sub else None
-        evidence.append({"confidence_gate": t, "n": len(sub),
-                         "win_rate": round(statistics.fmean(o.label for o in sub), 4) if sub else None,
-                         "mean_r": round(mean_r, 4) if mean_r is not None else None})
-        if chosen is None and len(sub) >= MIN_THRESHOLD_N and mean_r is not None and mean_r > 0:
-            chosen = t
+        tr = _r_stats([o for o in train if o.confidence is not None and o.confidence > t])
+        ho = _r_stats([o for o in hold if o.confidence is not None and o.confidence > t])
+        evidence.append({"confidence_gate": t, "train": tr, "holdout": ho})
+        if chosen is None and tr["n"] >= MIN_THRESHOLD_N and tr["lcb_r"] is not None and tr["lcb_r"] > 0:
+            chosen = (t, ho)
     proposed = dict(current)
-    reason = "no gate in the grid shows positive expectancy with enough samples: keep the current gate"
-    if chosen is not None and chosen != limits.confidence_gate:
-        proposed["confidence_gate"] = chosen
-        reason = f"lowest gate with n ≥ {MIN_THRESHOLD_N} and mean R > 0"
-    elif chosen is not None:
-        reason = "the current gate is already the lowest gate with positive expectancy"
+    reason = (f"no gate has n ≥ {MIN_THRESHOLD_N} independent training outcomes with mean R − {LCB_Z:g}·SE > 0: "
+              "keep the current gate")
+    if chosen is not None:
+        t, ho = chosen
+        confirmed = ho["n"] >= MIN_HOLDOUT_THRESHOLD_N and ho["mean_r"] is not None and ho["mean_r"] > 0
+        if not confirmed:
+            reason = (f"gate {t} passed on training data but the holdout did not confirm it "
+                      f"(n {ho['n']}, mean R {ho['mean_r']}): keep the current gate")
+        elif t != limits.confidence_gate:
+            proposed["confidence_gate"] = t
+            reason = (f"lowest gate with training mean R − {LCB_Z:g}·SE > 0 (independent outcomes) and a positive "
+                      f"holdout mean R; {len(GATE_GRID)} gates were tried, so treat as a hypothesis to re-test")
+        else:
+            reason = "the current gate is already the lowest gate that passes training and holdout"
     try:
         RiskLimits(**proposed)                         # must satisfy every locked L8 validator
     except ValidationError as exc:

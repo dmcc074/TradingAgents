@@ -121,6 +121,10 @@ async def run_trader(settings: Settings, stop: asyncio.Event, *, env: Mapping[st
     async def heartbeat() -> None:
         while not stop.is_set():
             await asyncio.sleep(1.0)
+            await pipeline.check_kill_switch()
+            if mode.mode is Mode.HALTED:
+                stop.set()                                   # wake the feed loop so the process exits (code 1)
+                return
             await pipeline.on_clock(clock.now())
             await metrics.flush(journal, clock.now())
 
