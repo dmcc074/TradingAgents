@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 from typing import Any, Mapping
 
-from specs.schemas import ExecutionMode, MapperThresholds, Mode, ReflexConfig, WakeupConfig
+from specs.schemas import QUESTION_SET_VERSION, ExecutionMode, MapperThresholds, Mode, ReflexConfig, WakeupConfig
 from src.common.clock import LiveClock
 from src.common.config import Settings, load_toml, read_dotenv
 from src.common.errors import ConfigError
@@ -94,6 +94,15 @@ async def run_trader(settings: Settings, stop: asyncio.Event, *, env: Mapping[st
     kill_switch = KillSwitch(settings.kill_switch_path)
     costs = CostModel(profile)
     calibrator = Calibrator.load(root / "config" / "calibration.json")
+    try:
+        calibrator.assert_matches(rcfg.model_id, QUESTION_SET_VERSION)
+    except ConfigError as exc:
+        log.critical("refusing to start: %s", exc)
+        mode.transition(Mode.REFUSED, f"calibration: {exc}")
+        await client.aclose()
+        cache.close()
+        await journal.close()
+        return 2
     risk = RiskEngine(limits, settings.strategy, settings, calibrator, kill_switch, costs,
                       DrawdownMonitor(limits, equity0), DailyLossMonitor(limits), CooldownTracker(limits), clock)
     exchange = PaperExchange(costs, clock, shorts_allowed=settings.strategy.shorts_allowed, starting_equity=equity0)

@@ -1,0 +1,58 @@
+[Unit]
+Description=TradingAgents read-only monitoring dashboard (127.0.0.1:8080)
+Documentation=file:///opt/tradingagents/src/dashboard/app.py
+After=network.target ta-trader.service
+# Monitoring only: never Requires= the trader; a dashboard failure must not touch trading.
+
+[Service]
+Type=simple
+User=ta
+WorkingDirectory=/opt/tradingagents
+# No secrets here: the dashboard needs no API key, so it does NOT read /etc/tradingagents/trader.env.
+Environment=TA_DATA_DIR=/var/lib/tradingagents/data
+Environment=KILL_SWITCH_PATH=/var/lib/tradingagents/KILL_SWITCH
+Environment=DASHBOARD_HOST=127.0.0.1
+Environment=DASHBOARD_PORT=8080
+# Optional overrides (DASHBOARD_PORT, TA_COST_PROFILE). DASHBOARD_HOST must stay loopback: the app refuses others.
+EnvironmentFile=-/etc/tradingagents/dashboard.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/tradingagents/.venv/bin/python -m src.dashboard
+Restart=on-failure
+RestartSec=10
+# exit 2 = refused configuration (e.g. a non-loopback DASHBOARD_HOST): do not restart-loop
+RestartPreventExitStatus=2
+
+# ---- resource containment (low-compute target) ----
+# Measured on the dev PC: ~39 MB private after import (FastAPI ≈ 11 MB of it); 64M leaves headroom for page cache.
+MemoryMax=64M
+CPUQuota=10%
+TasksMax=64
+Nice=10
+IOSchedulingClass=idle
+OOMScoreAdjust=500
+
+# ---- read-only isolation: the OS enforces what the code already does (SQLite mode=ro) ----
+ProtectSystem=strict
+ReadOnlyPaths=/var/lib/tradingagents
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

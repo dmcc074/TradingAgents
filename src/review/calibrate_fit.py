@@ -37,4 +37,6 @@ def fit_isotonic(x: Sequence[float], y: Sequence[int]) -> IsotonicMap:
             merged[-1] = [merged[-1][0] + last[0], merged[-1][1] + last[1], merged[-1][2] + last[2]]
     xs = tuple(round(m[2] / m[1], 6) for m in merged)
     ys = tuple(round(min(max(m[0] / m[1], 0.0), 1.0), 6) for m in merged)
+    if len(xs) == 1:                                  # one distinct x (or all pooled): a constant map, as 2 knots
+        xs, ys = xs * 2, ys * 2
     return IsotonicMap(xs, ys)

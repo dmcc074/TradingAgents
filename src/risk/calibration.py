@@ -37,6 +37,20 @@ class Calibrator:
             return cls(None)
         return cls(CalibrationArtifact.model_validate_json(Path(path).read_text(encoding="utf-8")))
 
+    def assert_matches(self, model_id: str, question_set_version: str) -> None:
+        """A promoted map must belong to the pinned model and question set (fail closed at startup)."""
+        from src.common.errors import ConfigError
+
+        a = self.artifact
+        if a is None:
+            return
+        if a.model_id != model_id:
+            raise ConfigError(f"calibration artifact is for model {a.model_id!r}, the pinned model is {model_id!r}"
+                              " (dry-run or stale map promoted?)")
+        if a.question_set_version != question_set_version:
+            raise ConfigError(f"calibration artifact is for question set {a.question_set_version!r}, "
+                              f"the runtime uses {question_set_version!r}")
+
     def is_ready(self, min_n: int) -> bool:
         return self.artifact is not None and self.artifact.n_total >= min_n
 

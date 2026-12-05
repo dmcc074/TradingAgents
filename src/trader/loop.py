@@ -429,6 +429,7 @@ class DecisionPipeline:
         await self._sync_fills()
         if report.entry_filled and self.portfolio.view().position(auth.symbol) is not None:
             self.portfolio.set_bracket(auth.symbol, auth.stop_px, auth.tp_px)
+            self.persist()                                   # the fill was saved before the bracket was recorded
         if report.entry_filled and not report.flattened and not (report.stop_ok and report.tp_ok):
             # L7 violated and the flatten failed: no new entries until an operator has looked (02 §7).
             self._escalate("risk_danger", Severity.CRITICAL, auth.symbol, auth.decision_id,

@@ -1,0 +1,181 @@
+# TradingAgents: operator runbook
+
+An autonomous BTC/ETH engine for **paper trading only**. Code owns all data, features, sizing, risk and orders.
+The Reflex model (Jev) only answers typed questions, and the deterministic risk layer can veto every answer
+(spec `specs/01_system_spec.md`, architecture `specs/02_architecture.md`). Live trading is **unreachable** in this
+build: there is no live venue adapter, and `EXECUTION_MODE=live` exits with code 3 before any network call.
+
+Three processes run 24/7:
+
+| Process | Command | Secrets | Writes |
+|---|---|---|---|
+| Recorder (public market data) | `python -m src.recorder --data <DATA>` | none | `<DATA>/events/`, `<DATA>/recorder/status.json` |
+| Paper trader | `python -m src.main` | `TYPESAFE_API_KEY` | `<DATA>/journal.sqlite3`, `<DATA>/jev_cache.sqlite3` |
+| Nightly review (00:30 UTC) | `python -m src.review.nightly_postmortem --journal <DATA>/journal.sqlite3` | none | `candidates/`, `reports/` only; the journal is opened read-only |
+
+`<DATA>` is `TA_DATA_DIR`. It must be a local path, **not inside OneDrive**, because sync can lock SQLite files.
+
+---
+
+## 1. One-time setup
+
+1. Install dependencies: `uv sync --frozen`. On the Windows dev PC, TLS is intercepted, so use
+   `uv --system-certs ...` for every `uv` command. Never disable certificate verification.
+2. `copy .env.example .env` (Windows) or `cp .env.example .env`, then set:
+   - `TYPESAFE_API_KEY=...` (never commit `.env`)
+   - `TA_DATA_DIR=C:\ta-data\data` (Windows) or `/var/lib/tradingagents/data` (Ubuntu)
+   - `KILL_SWITCH_PATH`: optional, defaults to `<project>/KILL_SWITCH`. Relative paths resolve against the
+     project root.
+   - Leave `EXECUTION_MODE=paper` and `LIVE_TRADING_CONFIRMED=false`.
+3. Synchronise the clock. The trader runs DEGRADED while `|local − exchange| > 500 ms` and re-checks every 60 s
+   until it is fixed.
+   - Windows (admin prompt): `w32tm /resync`
+   - Ubuntu: `timedatectl set-ntp true`
+4. Check the resolved configuration (it prints no secrets):
+   `uv run --system-certs python -m src.main --print-config`
+
+## 2. Start the 24/7 paper loop
+
+### Ubuntu server (the 24/7 target)
+Follow `deploy/ubuntu/README.md`. In short:
+```
+sudo cp deploy/ubuntu/ta-*.{service,timer} /etc/systemd/system/ && sudo systemctl daemon-reload
+sudo systemctl enable --now ta-recorder ta-trader ta-nightly.timer
+```
+systemd restarts the recorder always. It restarts the trader on failure, **except** after exit 1 (HALTED),
+exit 2 (REFUSED) or exit 3 (live refused): those wait for you.
+
+### Windows dev PC
+Use two terminals from the project root, with `TA_DATA_DIR` set in `.env`:
+```
+uv run --system-certs python -m src.recorder --data C:\ta-data\data
+uv run --system-certs python -m src.main
+```
+Nightly review, once a day after 00:00 UTC (or schedule it in Task Scheduler):
+```
+uv run --system-certs python -m src.review.nightly_postmortem --journal C:\ta-data\data\journal.sqlite3
+```
+
+### What a healthy start looks like
+- `preflight` log lines report config, kill switch, data_dir, tls, clock_skew and jev, each `ok`. A `FAIL` on a
+  non-critical check starts the trader DEGRADED (no new entries). A critical failure exits with code 2.
+- `restored state saved ...` (or `no saved state: fresh paper account`). Restarts resume the drawdown ladder, the
+  daily-loss pause, cooldowns and the paper account with its stops.
+- **No decisions for about 4 hours.** Features need 49 closed 5-minute bars of warm-up. After that, Jev is called
+  only when the wake-up filter fires (a shock, a regime shift, an open position, or the hourly heartbeat).
+- **Few or no trades is expected.** At Kraken Tier 1 UK spot fees (122–162 bp round trip), a take-profit only
+  covers costs when 5-minute ATR exceeds about 41–54 bp. See the open strategy decision in §7.
+
+## 3. Monitoring
+
+```
+uv run --system-certs python -m src.main --status          # human-readable
+uv run --system-certs python -m src.main --status --json   # for scripts; exit 0 = healthy, 1 = needs attention
+```
+It is read-only and safe beside a running trader. It shows the mode and since when, cash, HWM, drawdown tier, the
+daily pause, open positions **with their resting stop/TP**, decisions, fills and escalations in the last 24 h,
+recorder health and the kill switch.
+
+| `--status` attention line | Meaning | Action |
+|---|---|---|
+| `mode DEGRADED: clock: ...` | clock skew > 500 ms or unmeasurable | resync the clock; clears itself within ~60 s |
+| `mode DEGRADED: reflex: ...` | ≥ 3 Jev fallbacks in a row | check the API key, quota and network; the trader probes Jev hourly and recovers by itself |
+| `mode DEGRADED: preflight: ...` | another preflight warning (e.g. data dir inside OneDrive, TLS) | fix the cause, then restart the trader |
+| `mode DEGRADED: unprotected: ...` / `position(s) without a resting stop` | an entry could not get its stop/TP and the flatten failed | inspect the position now; flatten it via the kill switch if in doubt; restart after review |
+| `mode PAUSED_DAILY` | daily loss ≥ 3 % | none; it resumes at 00:00 UTC |
+| `mode REDUCE_ONLY` / `drawdown tier reduce_only` | drawdown ≥ 10 % from HWM | Brain review; see §5 |
+| `mode HALTED` / `drawdown tier halt` | drawdown ≥ 15 % or kill switch | see §4 |
+| `CRITICAL escalations in 24 h: ...` | see the escalation kinds below | read the journal row, then act |
+| `recorder unhealthy or stale` | the recorder reports unhealthy (no events for > 60 s, or < 2 GB free), or its status file is > 2 min old (the recorder is not running) | check the recorder process/logs and disk space |
+
+Escalation kinds (`escalations` table in the journal): `low_confidence`, `crisis` (blocked for Brain review),
+`fallback`, `token_budget`, `disagreement_high` (Reflex health), `risk_danger`, `stop_missing`, `reconciliation`
+(execution safety), `drawdown_step_down`, `brain_review_drawdown`, `drawdown_halt`, `daily_loss_halt`,
+`kill_switch` (L8 ladder). They are de-duplicated per hour.
+
+Logs: `journalctl -u ta-trader -f` and `journalctl -u ta-recorder -f` on Ubuntu, or the terminal on Windows.
+Daily reports land in `reports/nightly_YYYY-MM-DD.md`.
+
+## 4. Kill switch (emergency stop)
+
+Trigger it. The trader flattens every position and goes HALTED within about 1 s, then exits with code 1 and is
+not auto-restarted:
+```
+touch /var/lib/tradingagents/KILL_SWITCH                       # Ubuntu
+New-Item -ItemType File C:\path\to\KILL_SWITCH                 # Windows: the path --print-config shows
+```
+The 15 % drawdown halt trips the same file automatically.
+
+Recover only after you have reviewed the cause:
+1. `python -m src.main --status`, then read the journal's `escalations`, `ladder_events` and `mode_transitions`.
+2. Remove the kill-switch file.
+3. If a **15 % HALT** is recorded, the trader refuses to start (exit 2) until you reset the saved state. Removing
+   the file alone is not a reset:
+   ```
+   python -m src.main --reset-state --confirm     # archives trader_state; the next start is a fresh paper account
+   ```
+   On Ubuntu, run it as `ta` with the trader's environment (see `deploy/ubuntu/README.md` §7).
+4. Start the trader again.
+
+## 5. Reduce-only (10 % drawdown)
+
+New entries stop; stops, take-profits and time stops still run. The operator-acknowledge command for leaving
+REDUCE_ONLY in a running process is **not built yet**. Today, the way out after a Brain review is to stop the
+trader and run `--reset-state --confirm`. Note that this also resets the paper account.
+
+## 6. Promoting reviewed candidates
+
+The nightly review **never** changes `config/`. It writes, per UTC day:
+- `candidates/calibration_YYYY-MM-DD.json`: an isotonic map from Jev's direction probability to a calibrated
+  win probability.
+- `candidates/proposal_YYYY-MM-DD.json`: the calibration verdict plus a risk-limit proposal (`changes` is the diff
+  against the current limits).
+- `reports/nightly_YYYY-MM-DD.md`: Brier overall / per regime / per origin, reliability bins, session stats.
+
+Promote **only** when all of these hold in the proposal file:
+- `"dry_run": false`, the file name does not start with `dryrun_`, and `"origin": "shadow:jev"`.
+- `calibration.eligible_for_promotion` is `true`. That requires ≥ 300 **independent** outcomes (one per symbol per
+  1 h label horizon), and a map fitted on the first 70 % that beats raw probabilities on the last 30 %
+  (`brier_calibrated_holdout < brier_raw_holdout`).
+- For a gate change, `risk_limits.reason` says it passed the training lower confidence bound **and** the holdout.
+  It is still a hypothesis: 8 gates were tried.
+
+Procedure:
+1. `git checkout -b promote/YYYY-MM-DD`
+2. Calibration: copy `candidates/calibration_YYYY-MM-DD.json` to `config/calibration.json`.
+3. Thresholds: apply only the keys listed under `risk_limits.changes` to `config/risk_limits.toml`. The validators
+   reject anything outside the locked L8 envelope.
+4. `uv run --system-certs pytest tests -q`. All tests must pass.
+5. Commit with your approval, then restart the trader. At startup it **refuses** (exit 2) a calibration whose
+   `model_id` or question set differs from the pinned Jev model (`config/reflex.toml`). A promoted dry-run map
+   (`model_id: dryrun:...`) can never be used.
+
+Until a calibration is promoted, paper sizing runs in cold start: a fixed 0.1 % risk per trade, and only when the
+take-profit net of round-trip costs is positive.
+
+## 7. Replays, dry runs and research
+
+```
+# Offline replay of recorded events (no Jev calls). --arm rule_baseline | random | jev-cache
+uv run --system-certs python -m src.backtest C:\ta-data\data\events --arm rule_baseline --profile uk_spot_market
+
+# Nightly dry run on a replay journal (non-Jev origin → dryrun_* files, never promotable)
+uv run --system-certs python -m src.review.nightly_postmortem --journal data\replays\<file>.sqlite3 ^
+    --origin shadow:rule_baseline --day YYYY-MM-DD --candidates-dir data\dryrun\candidates --reports-dir data\dryrun\reports
+```
+Replays write their own journals under `data/replays/` and never touch the live journal or `config/`.
+
+**Open strategy decision.** At Kraken Tier 1 UK spot fees, the 1 h-horizon strategy rarely covers its round trip
+(`research/finalists/BTC.md` §4). Choose a longer horizon with wider stops, or a cheaper venue/fee tier, before
+any live-venue work. The Gate 4a edge evaluation needs ≥ 300 resolved samples from the recorder.
+
+## 8. Exit codes
+
+| Code | Meaning | Auto-restart (systemd) |
+|---|---|---|
+| 0 | clean stop (SIGTERM / Ctrl+C) | no |
+| 1 | HALTED (kill switch or 15 % drawdown) | **no**, needs review |
+| 2 | REFUSED: critical preflight failure, unusable saved state, recorded HALT, or calibration for another model | **no**, needs review |
+| 3 | live trading requested; refused (no live venue in this build) | **no** |
+
+Tests: `uv run --system-certs pytest tests -q`. Live Jev tests are opt-in with `TA_RUN_LIVE=1` and spend API calls.

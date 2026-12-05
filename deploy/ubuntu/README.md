@@ -23,3 +23,15 @@ Paper only. Live is unreachable in this build (no live venue adapter; `live_guar
    Removing the kill-switch file alone does not reset a recorded HALT.
 
 The recorder needs no secrets and imports none of the trading stack (this is enforced by a test).
+
+## Monitoring dashboard (optional, read-only)
+
+`deploy/dashboard.service` serves a read-only dashboard on `127.0.0.1:8080` (capped at `MemoryMax=64M`,
+`CPUQuota=10%`; the data directory is mounted read-only for it, and it reads no secrets).
+
+    sudo cp deploy/dashboard.service /etc/systemd/system/ta-dashboard.service
+    sudo systemctl daemon-reload && sudo systemctl enable --now ta-dashboard
+
+It binds loopback only and has no authentication; view it from your PC through an SSH tunnel:
+`ssh -L 8080:127.0.0.1:8080 <server>`, then open http://127.0.0.1:8080. Optional overrides
+(`DASHBOARD_PORT`, `TA_COST_PROFILE`) go in `/etc/tradingagents/dashboard.env`.

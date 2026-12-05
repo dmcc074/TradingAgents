@@ -1,0 +1,83 @@
+Phase 4 is built and the whole test suite passes: 318 passed, 4 skipped, 0 failed (uv run --system-certs pytest tests -v, 23 s). The 4 skips are the live Jev tests, which only run with TA_RUN_LIVE=1, so the suite made no paid API calls. The full verbose output is in C:\Users\dmcc0\AppData\Local\Temp\claude\s\942159819520\scratchpad\gate4_pytest.log.
+
+┌──────────────────────────────────────────────────────────────────────────────────┬────────┐
+│                                       Area                                       │ Passed │
+├──────────────────────────────────────────────────────────────────────────────────┼────────┤
+│ Contracts (specs/schemas.py)                                                     │ 60     │
+├──────────────────────────────────────────────────────────────────────────────────┼────────┤
+│ state + no-lookahead property tests                                              │ 41     │
+├──────────────────────────────────────────────────────────────────────────────────┼────────┤
+│ reflex (ensemble, mapper, Jev client, offline adapters)                          │ 43     │
+├──────────────────────────────────────────────────────────────────────────────────┼────────┤
+│ risk (gates, Kelly sizing, full ladder, SL/TP, engine)                           │ 90     │
+├──────────────────────────────────────────────────────────────────────────────────┼────────┤
+│ execution (mode machine, paper exchange, costs, reconcile)                       │ 37     │
+├──────────────────────────────────────────────────────────────────────────────────┼────────┤
+│ review (Brier, isotonic fit, candidates/ guard, nightly)                         │ 18     │
+├──────────────────────────────────────────────────────────────────────────────────┼────────┤
+│ backtest, replay end-to-end, recorder/marketdata, import boundaries, src/main.py │ 29     │
+└──────────────────────────────────────────────────────────────────────────────────┴────────┘
+
+What was built
+
+- Core modules: src/state → src/reflex → src/risk → src/execution → src/review, in that order. The replay and the live paper trader run the same decision pipeline (src/trader/loop.py).
+- Runner: python -m src.main starts in paper mode by default. A live request is refused before any client or network call is made (exit code 3); a test covers this.
+- Reflex adapters, all behind one ReflexClient interface:
+  - JevReflex for production;
+  - a deterministic network-free mock that runs the full Jev path;
+  - a cache-only replay adapter that holds when a response is missing;
+  - a rule baseline and a seeded random control arm.
+- Nightly review: src/review/nightly_postmortem.py computes Brier scores overall, per regime and per source, plus reliability bins. It writes a calibration candidate and a threshold proposal to candidates/ and a report to reports/.
+  - The writers are create-only and refuse any path outside those folders.
+  - A test confirms config/ is byte-identical after a run.
+  - Proposals must pass the locked risk validators and are marked as needing the regression suite and your approval.
+- Config and deployment: config/*.toml, with Kraken fees cited and dated 2026-12-05; .env.example holds flag names only; Ubuntu systemd units are in deploy/ubuntu.
+
+Replay results (synthetic 12 h fixture)
+
+- 95 snapshots, 0 causality violations, at most 345 state tokens.
+- The random arm made 3 trades; an always-long test arm made 8.
+- Every entry got a stop and a take-profit, and every fill was charged a fee.
+- On uk_spot_market, a take-profit exit still lost money. That confirms the earlier gate finding: the 160 bp round-trip cost is larger than the 84 bp take-profit.
+
+Decisions for you
+
+1. Changes to the approved Gate 3 tests:
+   - The replay test now generates a seeded 12 h synthetic fixture, because the planned 2 h one can't cover the ~4 h feature warm-up.
+   - I added 9 new test files and one regression test in the risk-ladder suite.
+2. A bug I fixed: code reported "caution" after 2 losses in a row, and caution blocks new trades. Only a win reset it, so the system could never trade again. I removed that rule; the spec'd 3-loss / 60-minute pause now handles streaks. specs/02_architecture.md is updated.
+3. Other deviations from the spec:
+   - The check that Jev's confidence matches its probabilities uses a 0.02 tolerance instead of 0.001, because Jev rounds to 2 decimals.
+   - Top of book now comes from Hyperliquid's bbo stream; l2Book only arrives every ~10 s.
+   - The random control arm is admitted only in offline replays. The engine refuses it in live mode.
+   - Paper market orders fill instantly at the best price plus slippage, with no 250 ms latency. That makes uk_spot_limit results look better than reality.
+   - Lot size and minimum order size are placeholders until a venue is chosen.
+4. Edge evaluation (Gate 4a) can't run yet. The code exists, but it needs recorded market data; synthetic data only proves the code path works. Run the recorder 24/7 first.
+5. Your PC's clock is 23.4 s behind the exchange. Preflight puts the trader in degraded mode until it's fixed. Resync Windows time from an admin prompt: w32tm /resync.
+6. data/ is inside OneDrive. Sync can lock the SQLite files. Set TA_DATA_DIR to a local path such as C:\ta-data.
+7. Not run: the trader against live Jev. It needs ~4 h of warm-up and would spend API calls. Running python -m src.main starts it whenever you want.
+
+Nothing is committed and research/ was not touched. The new files are under src/, config/, deploy/, .env.example and tests/; specs/ and two existing tests were modified.
+
+Stopping at Gate 4 for your approval. If you approve, I'll stage only specs/, src/, tests/, config/, deploy/ and .env.example and commit on phase2-3/architecture-tests or a new phase4/build branch, whichever you prefer.
+
+----------------------------------
+
+Gate 4 is approved. Execute Phase 5 (Adversarial Review):
+
+Put on a hostile quantitative auditor persona and attack the codebase we just built. Check every file for:
+1. Any code path where model output can bypass a deterministic risk limit, position cap, or kill switch.
+2. Subtle lookahead bias in candle/order-book timestamps or rolling volatility windows.
+3. Unmodeled taker fees, funding costs, or slippage that would turn a marginal edge negative.
+4. Async race conditions, duplicate order submission on retries, or unhandled exchange/Reflex API timeouts.
+5. Overfitting risks in the overnight Brier review loop.
+
+Fix every flaw you uncover, re-run `pytest`, and end with a thorough section titled "WHAT COULD I BE WRONG ABOUT?" prioritizing capital survival over backtest optics. Wait for my approval at Gate 5.
+
+-----------------------------
+
+Gate 5 is approved. Execute Phase 6 (Ship & Dry-Run Verification):
+
+1. Run an end-to-end replay / paper-trading simulation using historical or live public market data and the finalist configs from `research/finalists/`.
+2. Execute a dry run of `src/review/nightly_postmortem.py` against the simulated trade logs and verify it generates a valid Brier score report and candidate diff in `candidates/`.
+3. Provide the exact runbook (`README.md`) for starting the 24/7 paper loop, monitoring health/escalations, triggering the kill switch, and promoting reviewed candidates.

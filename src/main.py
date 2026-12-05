@@ -3,6 +3,7 @@
     python -m src.main                 # paper trading on live public market data (default, the only mode)
     python -m src.main --print-config  # show the resolved, secret-free configuration and exit
     python -m src.main --reset-state --confirm   # archive the saved restart state (ladder + paper account)
+    python -m src.main --status [--json]         # read-only health check; exit 0 healthy, 1 needs attention
 
 EXECUTION_MODE defaults strictly to ``paper``: only the exact lowercase value "live" requests live, and live is
 refused in this build (no live exchange adapter until the operator selects a venue; live_guard always fails).
@@ -32,6 +33,8 @@ def main(argv: list[str] | None = None, *, env: Mapping[str, str] | None = None)
     ap.add_argument("--reset-state", action="store_true",
                     help="archive and clear the saved restart state (needs --confirm); next start is a fresh account")
     ap.add_argument("--confirm", action="store_true", help="confirm --reset-state")
+    ap.add_argument("--status", action="store_true", help="read-only health check (exit 1 = needs attention)")
+    ap.add_argument("--json", action="store_true", help="with --status: machine-readable output")
     ap.add_argument("--log-level", default="INFO")
     args = ap.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):           # Windows cp1252 consoles must never crash on log text
@@ -53,6 +56,10 @@ def main(argv: list[str] | None = None, *, env: Mapping[str, str] | None = None)
             "jev_api_key_configured": bool(env.get("TYPESAFE_API_KEY")),
         }, indent=2))
         return 0
+    if args.status:
+        from src.trader.status import run_status
+
+        return run_status(settings, as_json=args.json)
     if args.reset_state:
         return _reset_state(settings, confirm=args.confirm)
     logging.getLogger("ta").info("starting trader: EXECUTION_MODE=%s", settings.execution_mode.value)

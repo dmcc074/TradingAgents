@@ -13,6 +13,11 @@ dependencies = [
 ]
 
 [dependency-groups]
+# Read-only monitoring dashboard (src/dashboard). Never imported by the trader/recorder.
+dashboard = [
+    "fastapi>=0.165,<0.166",
+    "uvicorn>=0.55,<0.56",
+]
 dev = [
     "pytest>=9.0",
     "pytest-asyncio>=1.4",
@@ -21,6 +26,7 @@ dev = [
 
 [tool.uv]
 package = false
+default-groups = ["dev", "dashboard"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
