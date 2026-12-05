@@ -135,7 +135,7 @@ class RiskEngine:
             decision=decision, envelope_valid=envelope_valid and entry_px > 0, mode=mode,
             kill_switch_tripped=self.kill_switch.is_tripped(), strategy=self.strategy, limits=self.limits,
             dd_tier=self.dd.tier, daily_halted=self.daily.halted_until() is not None,
-            code_risk_state=code_risk_state(self.dd.tier, self.daily.loss_frac(), self.degraded),
+            code_risk_state=code_risk_state(self.dd.tier, self.daily.loss_frac(), self.degraded, limits=self.limits),
             position_open=(portfolio.position(env.symbol) is not None
                            or open_positions >= self.limits.max_concurrent_positions),
             cooldown_active=self.cooldowns.blocked(env.symbol, now), entries_today=self.entries_today(now),

@@ -489,6 +489,7 @@ class RiskLimits(BaseModel):
 
     model_config = STRICT
     daily_loss_limit: Annotated[float, Field(gt=0, le=0.03)] = 0.03
+    caution_daily_loss: Annotated[float, Field(gt=0)] = 0.02     # code risk state CAUTION (gate G8) [DEFAULT]
     dd_step_down: Annotated[float, Field(gt=0)] = 0.05
     dd_reduce_only: Annotated[float, Field(gt=0)] = 0.10
     dd_halt: Annotated[float, Field(gt=0, le=0.15)] = 0.15
@@ -524,6 +525,8 @@ class RiskLimits(BaseModel):
             raise ValueError("drawdown ladder is locked at 5 % / 10 % / 15 % (L8)")
         if self.daily_loss_limit != 0.03:
             raise ValueError("daily loss limit is locked at 3 % (L8)")
+        if not self.caution_daily_loss < self.daily_loss_limit:
+            raise ValueError("caution_daily_loss must be below daily_loss_limit")
         if not self.step_down_clear_below < self.dd_step_down:
             raise ValueError("step_down_clear_below must be below dd_step_down (hysteresis)")
         if self.step_down_kelly_multiplier > self.kelly_multiplier / 2 + 1e-12:

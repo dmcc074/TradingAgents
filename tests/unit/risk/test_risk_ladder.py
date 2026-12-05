@@ -192,4 +192,4 @@ def test_loss_streak_pauses_then_releases_instead_of_deadlocking() -> None:
     assert cd.blocked("BTC", end + timedelta(minutes=lim.consecutive_loss_pause_min - 1))
     assert not cd.blocked("BTC", end + timedelta(minutes=lim.consecutive_loss_pause_min + 1))
     assert cd.consecutive_losses == 0
-    assert cb.code_risk_state(DrawdownTier.NONE, 0.0, False) is RiskState.SAFE
+    assert cb.code_risk_state(DrawdownTier.NONE, 0.0, False, limits=RiskLimits()) is RiskState.SAFE

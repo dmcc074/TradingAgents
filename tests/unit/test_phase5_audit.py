@@ -172,3 +172,53 @@ def test_funding_cost_is_side_aware_and_conservative_when_side_unknown() -> None
     assert cm.round_trip_cost_frac(funding_8h_bp=8.0, horizon_s=3600, side=Direction.SHORT) == pytest.approx(base)
     assert cm.round_trip_cost_frac(funding_8h_bp=-8.0, horizon_s=3600, side=Direction.LONG) == pytest.approx(base)
     assert cm.round_trip_cost_frac(funding_8h_bp=-8.0, horizon_s=3600) == pytest.approx(base + 1e-4)
+
+
+# ----------------------------------------------------------------------------- 6. code risk state reads RiskLimits
+def test_code_risk_state_caution_threshold_comes_from_limits() -> None:
+    from specs.schemas import DrawdownTier, RiskLimits, RiskState
+    cb = impl("src.risk.circuit_breakers")
+    assert cb.code_risk_state(DrawdownTier.NONE, 0.016, False, limits=RiskLimits()) is RiskState.SAFE
+    tight = RiskLimits(caution_daily_loss=0.015)
+    assert cb.code_risk_state(DrawdownTier.NONE, 0.016, False, limits=tight) is RiskState.CAUTION
+
+
+def test_code_risk_state_danger_matches_the_daily_monitor_boundary() -> None:
+    from specs.schemas import DrawdownTier, RiskLimits, RiskState
+    cb = impl("src.risk.circuit_breakers")
+    lim = RiskLimits()
+    just_under = lim.daily_loss_limit * (1 - 1e-12)                 # the monitor already counts this as breached
+    assert cb.code_risk_state(DrawdownTier.NONE, just_under, False, limits=lim) is RiskState.DANGER
+
+
+def test_caution_must_sit_below_the_daily_loss_limit() -> None:
+    from pydantic import ValidationError
+
+    from specs.schemas import RiskLimits
+    with pytest.raises(ValidationError):
+        RiskLimits(caution_daily_loss=0.03)
+
+
+def test_engine_uses_its_own_limits_for_code_risk_state(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    from specs.schemas import CostScenario, Mode, ReasonCode, RiskLimits
+    from tests.conftest import make_decision, make_envelope
+    cfg, cb, eng = impl("src.common.config"), impl("src.risk.circuit_breakers"), impl("src.risk.engine")
+    cal, ks, costs, clock = (impl("src.risk.calibration"), impl("src.risk.kill_switch"), impl("src.execution.costs"),
+                             impl("src.common.clock"))
+    t = impl("src.state.types")
+    lim = RiskLimits(caution_daily_loss=0.005)
+    prof = CostScenario(name="perps", venue_kind="perp", maker_bp=2, taker_bp=5, entry_liquidity="taker",
+                        source_url="https://www.kraken.com/pro/fees", retrieved="2026-12-05")
+    now = T0 + timedelta(seconds=1)
+    daily = cb.DailyLossMonitor(lim)
+    daily.update(10_000.0, now)
+    daily.update(9_900.0, now)                                       # 1 % daily loss: ≥ 0.5 % caution
+    engine = eng.RiskEngine(lim, StrategyConfig(), cfg.load_settings({}, tmp_path), cal.Calibrator(None),
+                            ks.KillSwitch(tmp_path / "KS"), costs.CostModel(prof), cb.DrawdownMonitor(lim, 10_000.0),
+                            daily, cb.CooldownTracker(lim), clock.ReplayClock(now))
+    book = t.BookSnapshot("BTC", T0, T0, (t.BookLevel(99.99, 500.0),), (t.BookLevel(100.01, 500.0),))
+    out = engine.authorize(make_decision(), make_envelope(),
+                           impl("src.execution.portfolio").Portfolio(10_000.0).view(), book, Mode.PAPER_RUNNING)
+    assert out.reason is ReasonCode.G8_RISK_STATE_CODE

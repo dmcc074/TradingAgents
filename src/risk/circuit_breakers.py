@@ -206,14 +206,18 @@ class CooldownTracker:
         return until is not None and now < until
 
 
-def code_risk_state(tier: DrawdownTier, daily_loss_frac: float, degraded: bool) -> RiskState:
+def code_risk_state(tier: DrawdownTier, daily_loss_frac: float, degraded: bool, *, limits: RiskLimits) -> RiskState:
     """Code's own risk view (gate G8). STEP_DOWN stays SAFE: its response is smaller limits, not a block.
+
+    Thresholds come from RiskLimits (daily_loss_limit → DANGER, caution_daily_loss → CAUTION), with the same
+    inclusive epsilon as DailyLossMonitor so both agree at the boundary.
 
     Loss streaks are NOT a risk state: a streak-based CAUTION would block entries until a win that can then never
     happen (deadlock). Streaks are handled by CooldownTracker's time-boxed pause (N losses → pause, L8 config).
     """
-    if degraded or tier_rank(tier) >= tier_rank(DrawdownTier.REDUCE_ONLY) or daily_loss_frac >= 0.03:
+    if (degraded or tier_rank(tier) >= tier_rank(DrawdownTier.REDUCE_ONLY)
+            or _reached(daily_loss_frac, limits.daily_loss_limit, 1.0)):
         return RiskState.DANGER
-    if daily_loss_frac >= 0.02:                                     # [DEFAULT]
+    if _reached(daily_loss_frac, limits.caution_daily_loss, 1.0):
         return RiskState.CAUTION
     return RiskState.SAFE

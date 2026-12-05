@@ -2,6 +2,7 @@
 # a value outside the locked envelope makes the trader refuse to start. Changes go through candidates/ + approval.
 [risk]
 daily_loss_limit = 0.03
+caution_daily_loss = 0.02          # code risk state CAUTION (blocks new entries, gate G8); must be < daily_loss_limit
 dd_step_down = 0.05
 dd_reduce_only = 0.10
 dd_halt = 0.15
