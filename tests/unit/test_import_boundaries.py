@@ -1,0 +1,71 @@
+"""Architecture boundaries enforced by test (02 ADR-0003 / L9, ADR-0004, CLAUDE.md).
+
+- The recorder is decoupled: it never imports trading, model, risk, execution or state code, nor typesafe_sdk / numpy.
+- Nothing under src/ imports AgenKit (a dev kit) or the research/ tree.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from tests.conftest import impl
+
+ROOT = Path(__file__).resolve().parents[2]
+RECORDER_FORBIDDEN = ("src.trader", "src.reflex", "src.risk", "src.execution", "src.state", "src.backtest",
+                      "src.review", "typesafe_sdk", "numpy")
+
+
+def _imports(path: Path) -> set[str]:
+    out: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            out |= {a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            out.add(node.module)
+    return out
+
+
+def _hits(mods: set[str], banned: tuple[str, ...]) -> set[str]:
+    return {m for m in mods for b in banned if m == b or m.startswith(b + ".")}
+
+
+def test_recorder_static_imports_stay_inside_the_allowed_surface() -> None:
+    impl("src.recorder.service")
+    for pkg in ("recorder", "marketdata"):
+        for path in (ROOT / "src" / pkg).rglob("*.py"):
+            assert not _hits(_imports(path), RECORDER_FORBIDDEN), path.relative_to(ROOT).as_posix()
+
+
+def test_recorder_runtime_import_closure_excludes_trading_stack() -> None:
+    impl("src.recorder.service")
+    code = (
+        "import sys, json; sys.path.insert(0, sys.argv[1]);"
+        "import src.recorder.__main__, src.recorder.service, src.marketdata.hyperliquid_public;"
+        "print(json.dumps(sorted(sys.modules)))"
+    )
+    proc = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT)], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    loaded = set(json.loads(proc.stdout))
+    assert not _hits(loaded, RECORDER_FORBIDDEN)
+
+
+@pytest.mark.parametrize("banned", [("agenkit",), ("research",)])
+def test_runtime_code_never_imports_dev_kit_or_research(banned: tuple[str, ...]) -> None:
+    src = ROOT / "src"
+    if not src.exists():
+        pytest.fail("RED — not implemented yet: src/ (Phase 4)", pytrace=False)
+    for path in src.rglob("*.py"):
+        assert not _hits(_imports(path), banned), path.relative_to(ROOT).as_posix()
+
+
+def test_specs_schemas_has_no_runtime_dependencies_beyond_pydantic() -> None:
+    allowed = {"__future__", "hashlib", "math", "re", "datetime", "enum", "typing", "uuid", "pydantic", "decimal",
+               "collections", "collections.abc", "dataclasses", "functools"}
+    mods = _imports(ROOT / "specs" / "schemas.py")
+    assert {m.split(".")[0] for m in mods} <= {a.split(".")[0] for a in allowed}, mods

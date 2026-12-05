@@ -1,0 +1,343 @@
+{
+  "$defs": {
+    "AbstainReason": {
+      "enum": [
+        "low_consensus",
+        "unstable"
+      ],
+      "title": "AbstainReason",
+      "type": "string"
+    },
+    "Direction": {
+      "enum": [
+        "long",
+        "short",
+        "flat"
+      ],
+      "title": "Direction",
+      "type": "string"
+    },
+    "FallbackReason": {
+      "enum": [
+        "timeout",
+        "insufficient_samples",
+        "malformed",
+        "auth",
+        "rate_limited",
+        "token_budget",
+        "unexpected"
+      ],
+      "title": "FallbackReason",
+      "type": "string"
+    },
+    "ReflexRaw": {
+      "additionalProperties": false,
+      "description": "Ensemble-aggregated model output (means over successful samples) plus disagreement metrics.",
+      "properties": {
+        "abstain_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AbstainReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "direction_confidence_vendor": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Direction Confidence Vendor",
+          "type": "number"
+        },
+        "direction_consensus": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Direction Consensus",
+          "type": "number"
+        },
+        "direction_disagreement": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Direction Disagreement",
+          "type": "number"
+        },
+        "direction_pmax_std": {
+          "minimum": 0.0,
+          "title": "Direction Pmax Std",
+          "type": "number"
+        },
+        "direction_probs": {
+          "additionalProperties": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "propertyNames": {
+            "$ref": "#/$defs/Direction"
+          },
+          "title": "Direction Probs",
+          "type": "object"
+        },
+        "input_tokens": {
+          "minimum": 0,
+          "title": "Input Tokens",
+          "type": "integer"
+        },
+        "latency_ms": {
+          "minimum": 0,
+          "title": "Latency Ms",
+          "type": "integer"
+        },
+        "question_set_version": {
+          "const": "qset/1",
+          "default": "qset/1",
+          "title": "Question Set Version",
+          "type": "string"
+        },
+        "regime_disagreement": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Regime Disagreement",
+          "type": "number"
+        },
+        "regime_probs": {
+          "additionalProperties": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "propertyNames": {
+            "$ref": "#/$defs/Regime"
+          },
+          "title": "Regime Probs",
+          "type": "object"
+        },
+        "risk_probs": {
+          "additionalProperties": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "propertyNames": {
+            "$ref": "#/$defs/RiskState"
+          },
+          "title": "Risk Probs",
+          "type": "object"
+        },
+        "samples_ok": {
+          "minimum": 3,
+          "title": "Samples Ok",
+          "type": "integer"
+        },
+        "samples_requested": {
+          "minimum": 1,
+          "title": "Samples Requested",
+          "type": "integer"
+        },
+        "setup_probs": {
+          "items": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "title": "Setup Probs",
+          "type": "array"
+        },
+        "setup_score": {
+          "maximum": 3.0,
+          "minimum": 0.0,
+          "title": "Setup Score",
+          "type": "number"
+        },
+        "state_tokens_measured": {
+          "anyOf": [
+            {
+              "maximum": 360,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "State Tokens Measured"
+        },
+        "toxic_noul": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Toxic Noul",
+          "type": "number"
+        },
+        "toxic_noul_std": {
+          "minimum": 0.0,
+          "title": "Toxic Noul Std",
+          "type": "number"
+        }
+      },
+      "required": [
+        "regime_probs",
+        "direction_probs",
+        "direction_confidence_vendor",
+        "toxic_noul",
+        "setup_score",
+        "setup_probs",
+        "risk_probs",
+        "samples_requested",
+        "samples_ok",
+        "direction_disagreement",
+        "direction_consensus",
+        "regime_disagreement",
+        "direction_pmax_std",
+        "toxic_noul_std",
+        "abstain_reason",
+        "latency_ms",
+        "input_tokens",
+        "state_tokens_measured"
+      ],
+      "title": "ReflexRaw",
+      "type": "object"
+    },
+    "Regime": {
+      "enum": [
+        "trending",
+        "mean_reverting",
+        "high_vol",
+        "crisis"
+      ],
+      "title": "Regime",
+      "type": "string"
+    },
+    "RiskState": {
+      "enum": [
+        "safe",
+        "caution",
+        "danger"
+      ],
+      "title": "RiskState",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "The six judged fields. Contains NO price, size, stop or take-profit fields (L7).",
+  "properties": {
+    "as_of_ts": {
+      "format": "date-time",
+      "title": "As Of Ts",
+      "type": "string"
+    },
+    "confidence": {
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Confidence",
+      "type": "number"
+    },
+    "decision_id": {
+      "format": "uuid",
+      "title": "Decision Id",
+      "type": "string"
+    },
+    "decision_ts": {
+      "format": "date-time",
+      "title": "Decision Ts",
+      "type": "string"
+    },
+    "direction": {
+      "$ref": "#/$defs/Direction"
+    },
+    "fallback_reason": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FallbackReason"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "model_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Model Id"
+    },
+    "raw": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReflexRaw"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "regime": {
+      "$ref": "#/$defs/Regime"
+    },
+    "risk_state": {
+      "$ref": "#/$defs/RiskState"
+    },
+    "schema_version": {
+      "const": "reflex/1",
+      "default": "reflex/1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "setup_quality": {
+      "maximum": 3,
+      "minimum": 0,
+      "title": "Setup Quality",
+      "type": "integer"
+    },
+    "snapshot_id": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Snapshot Id",
+      "type": "string"
+    },
+    "source": {
+      "enum": [
+        "jev",
+        "rule_baseline",
+        "fallback"
+      ],
+      "title": "Source",
+      "type": "string"
+    },
+    "symbol": {
+      "maxLength": 32,
+      "minLength": 1,
+      "title": "Symbol",
+      "type": "string"
+    },
+    "toxic_flow": {
+      "title": "Toxic Flow",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "decision_id",
+    "snapshot_id",
+    "symbol",
+    "as_of_ts",
+    "decision_ts",
+    "source",
+    "model_id",
+    "regime",
+    "direction",
+    "confidence",
+    "toxic_flow",
+    "setup_quality",
+    "risk_state",
+    "raw"
+  ],
+  "title": "ReflexDecision",
+  "type": "object"
+}

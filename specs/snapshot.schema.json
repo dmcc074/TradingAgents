@@ -1,0 +1,372 @@
+{
+  "$defs": {
+    "ModelSnapshot": {
+      "additionalProperties": false,
+      "description": "Exactly what Jev sees. No symbol, no absolute time, no absolute price (anti-memorisation).",
+      "properties": {
+        "deriv": {
+          "$ref": "#/$defs/SnapDeriv"
+        },
+        "flow": {
+          "$ref": "#/$defs/SnapFlow"
+        },
+        "pos": {
+          "$ref": "#/$defs/SnapPos"
+        },
+        "px": {
+          "$ref": "#/$defs/SnapPx"
+        },
+        "sess": {
+          "$ref": "#/$defs/Session"
+        },
+        "vol": {
+          "$ref": "#/$defs/SnapVol"
+        }
+      },
+      "required": [
+        "sess",
+        "px",
+        "vol",
+        "flow",
+        "deriv",
+        "pos"
+      ],
+      "title": "ModelSnapshot",
+      "type": "object"
+    },
+    "PositionSide": {
+      "enum": [
+        "flat",
+        "long",
+        "short"
+      ],
+      "title": "PositionSide",
+      "type": "string"
+    },
+    "Session": {
+      "enum": [
+        "asia",
+        "eu",
+        "us"
+      ],
+      "title": "Session",
+      "type": "string"
+    },
+    "SnapDeriv": {
+      "additionalProperties": false,
+      "properties": {
+        "basis_bp": {
+          "maximum": 9999,
+          "minimum": -9999,
+          "title": "Basis Bp",
+          "type": "integer"
+        },
+        "fund_8h_bp": {
+          "maximum": 999.9,
+          "minimum": -999.9,
+          "title": "Fund 8H Bp",
+          "type": "number"
+        },
+        "fund_z": {
+          "maximum": 9.9,
+          "minimum": -9.9,
+          "title": "Fund Z",
+          "type": "number"
+        },
+        "oi_1h_pct": {
+          "maximum": 999.9,
+          "minimum": -999.9,
+          "title": "Oi 1H Pct",
+          "type": "number"
+        },
+        "oi_24h_pct": {
+          "maximum": 999.9,
+          "minimum": -999.9,
+          "title": "Oi 24H Pct",
+          "type": "number"
+        }
+      },
+      "required": [
+        "fund_8h_bp",
+        "fund_z",
+        "oi_1h_pct",
+        "oi_24h_pct",
+        "basis_bp"
+      ],
+      "title": "SnapDeriv",
+      "type": "object"
+    },
+    "SnapFlow": {
+      "additionalProperties": false,
+      "properties": {
+        "big_prints": {
+          "maximum": 99,
+          "minimum": 0,
+          "title": "Big Prints",
+          "type": "integer"
+        },
+        "depth_vs_7d": {
+          "maximum": 99.99,
+          "minimum": 0.0,
+          "title": "Depth Vs 7D",
+          "type": "number"
+        },
+        "obi": {
+          "maximum": 1.0,
+          "minimum": -1.0,
+          "title": "Obi",
+          "type": "number"
+        },
+        "obi_d5m": {
+          "maximum": 2.0,
+          "minimum": -2.0,
+          "title": "Obi D5M",
+          "type": "number"
+        },
+        "spread_bp": {
+          "maximum": 999.9,
+          "minimum": 0.0,
+          "title": "Spread Bp",
+          "type": "number"
+        },
+        "taker_buy": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Taker Buy",
+          "type": "number"
+        },
+        "trades_z": {
+          "maximum": 9.9,
+          "minimum": -9.9,
+          "title": "Trades Z",
+          "type": "number"
+        },
+        "vol_z": {
+          "maximum": 9.9,
+          "minimum": -9.9,
+          "title": "Vol Z",
+          "type": "number"
+        }
+      },
+      "required": [
+        "spread_bp",
+        "obi",
+        "obi_d5m",
+        "depth_vs_7d",
+        "taker_buy",
+        "trades_z",
+        "vol_z",
+        "big_prints"
+      ],
+      "title": "SnapFlow",
+      "type": "object"
+    },
+    "SnapPos": {
+      "additionalProperties": false,
+      "properties": {
+        "bars_held": {
+          "maximum": 9999,
+          "minimum": 0,
+          "title": "Bars Held",
+          "type": "integer"
+        },
+        "side": {
+          "$ref": "#/$defs/PositionSide"
+        },
+        "upnl_r": {
+          "maximum": 99.99,
+          "minimum": -99.99,
+          "title": "Upnl R",
+          "type": "number"
+        }
+      },
+      "required": [
+        "side",
+        "upnl_r",
+        "bars_held"
+      ],
+      "title": "SnapPos",
+      "type": "object"
+    },
+    "SnapPx": {
+      "additionalProperties": false,
+      "properties": {
+        "ema20_slope": {
+          "maximum": 999.9,
+          "minimum": -999.9,
+          "title": "Ema20 Slope",
+          "type": "number"
+        },
+        "r_1h_bp": {
+          "maximum": 9999,
+          "minimum": -9999,
+          "title": "R 1H Bp",
+          "type": "integer"
+        },
+        "r_4h_bp": {
+          "maximum": 9999,
+          "minimum": -9999,
+          "title": "R 4H Bp",
+          "type": "integer"
+        },
+        "r_5m_bp": {
+          "maximum": 9999,
+          "minimum": -9999,
+          "title": "R 5M Bp",
+          "type": "integer"
+        },
+        "vs_ema50_bp": {
+          "maximum": 9999,
+          "minimum": -9999,
+          "title": "Vs Ema50 Bp",
+          "type": "integer"
+        },
+        "vs_vwap_bp": {
+          "maximum": 9999,
+          "minimum": -9999,
+          "title": "Vs Vwap Bp",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "r_5m_bp",
+        "r_1h_bp",
+        "r_4h_bp",
+        "vs_vwap_bp",
+        "vs_ema50_bp",
+        "ema20_slope"
+      ],
+      "title": "SnapPx",
+      "type": "object"
+    },
+    "SnapVol": {
+      "additionalProperties": false,
+      "properties": {
+        "atr_bp": {
+          "maximum": 9999,
+          "minimum": 0,
+          "title": "Atr Bp",
+          "type": "integer"
+        },
+        "rng_pctl_30d": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Rng Pctl 30D",
+          "type": "number"
+        },
+        "rv_1h_pct": {
+          "maximum": 9999.9,
+          "minimum": 0.0,
+          "title": "Rv 1H Pct",
+          "type": "number"
+        },
+        "rv_24h_pct": {
+          "maximum": 9999.9,
+          "minimum": 0.0,
+          "title": "Rv 24H Pct",
+          "type": "number"
+        },
+        "rv_ratio": {
+          "maximum": 99.99,
+          "minimum": 0.0,
+          "title": "Rv Ratio",
+          "type": "number"
+        }
+      },
+      "required": [
+        "rv_1h_pct",
+        "rv_24h_pct",
+        "rv_ratio",
+        "atr_bp",
+        "rng_pctl_30d"
+      ],
+      "title": "SnapVol",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Code-only wrapper; never sent to the model. Second line of defence for causality (L6, spec 01 \u00a74.3).",
+  "properties": {
+    "as_of_ts": {
+      "format": "date-time",
+      "title": "As Of Ts",
+      "type": "string"
+    },
+    "built_ts": {
+      "format": "date-time",
+      "title": "Built Ts",
+      "type": "string"
+    },
+    "data_gaps": {
+      "minimum": 0,
+      "title": "Data Gaps",
+      "type": "integer"
+    },
+    "feature_event_ts": {
+      "additionalProperties": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "title": "Feature Event Ts",
+      "type": "object"
+    },
+    "feature_recv_ts": {
+      "additionalProperties": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "title": "Feature Recv Ts",
+      "type": "object"
+    },
+    "max_staleness_ms": {
+      "minimum": 0,
+      "title": "Max Staleness Ms",
+      "type": "integer"
+    },
+    "model_snapshot": {
+      "$ref": "#/$defs/ModelSnapshot"
+    },
+    "schema_version": {
+      "const": "envelope/1",
+      "default": "envelope/1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "serialized": {
+      "maxLength": 504,
+      "minLength": 2,
+      "title": "Serialized",
+      "type": "string"
+    },
+    "snapshot_id": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Snapshot Id",
+      "type": "string"
+    },
+    "symbol": {
+      "maxLength": 32,
+      "minLength": 1,
+      "title": "Symbol",
+      "type": "string"
+    },
+    "weekend": {
+      "title": "Weekend",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "snapshot_id",
+    "symbol",
+    "as_of_ts",
+    "built_ts",
+    "weekend",
+    "model_snapshot",
+    "serialized",
+    "feature_event_ts",
+    "feature_recv_ts",
+    "max_staleness_ms",
+    "data_gaps"
+  ],
+  "title": "SnapshotEnvelope",
+  "type": "object"
+}
