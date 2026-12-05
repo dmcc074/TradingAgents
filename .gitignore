@@ -8,3 +8,7 @@ KILL_SWITCH
 # runtime outputs (recorder DBs, Jev response cache, reports)
 data/
 reports/
+
+# server: the ta user's home is the checkout, so uv's managed Python and cache land here
+.local/
+.cache/
