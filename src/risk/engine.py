@@ -86,6 +86,12 @@ class RiskEngine:
     def entries_today(self, now: datetime) -> int:
         return self._entries.get(self._day(now), 0)
 
+    def export_entries(self) -> dict[str, int]:
+        return {d.isoformat(): n for d, n in sorted(self._entries.items())}
+
+    def restore_entries(self, d: Mapping[str, int]) -> None:
+        self._entries = {datetime.fromisoformat(k): int(v) for k, v in d.items()}
+
     def _sizing(self, decision: ReflexDecision, env: SnapshotEnvelope, portfolio: PortfolioView, entry_px: float,
                 stop_frac: float, tp_frac: float) -> SizingResult:
         cost = self.costs.round_trip_cost_frac(funding_8h_bp=env.model_snapshot.deriv.fund_8h_bp,

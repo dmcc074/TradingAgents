@@ -113,6 +113,9 @@ class DrawdownMonitor:
                 self._tier = DrawdownTier.NONE                     # hysteresis: clears only below 3 %
         return self._tier
 
+    def export_state(self) -> dict[str, object]:
+        return {"hwm": self._hwm, "tier": self._tier.value}
+
     def acknowledge_reduce_only(self) -> bool:
         """Operator acknowledgement; succeeds only in REDUCE_ONLY with drawdown back under 10 %."""
         if self._tier is not DrawdownTier.REDUCE_ONLY:
@@ -159,6 +162,10 @@ class DailyLossMonitor:
     def halted_until(self) -> datetime | None:
         return self._halted_until
 
+    def export_state(self) -> dict[str, object]:
+        return {"day": self._day.isoformat() if self._day else None, "day_start_equity": self.day_start_equity,
+                "halted_until": self._halted_until.isoformat() if self._halted_until else None}
+
     def loss_frac(self) -> float:
         if not self.day_start_equity or self._last_equity is None:
             return 0.0
@@ -185,6 +192,14 @@ class CooldownTracker:
             self._until[symbol] = max(until, self._until.get(symbol, until))
         else:
             self.consecutive_losses = 0
+
+    def export_state(self) -> dict[str, object]:
+        return {"until": {s: t.isoformat() for s, t in sorted(self._until.items())},
+                "consecutive_losses": self.consecutive_losses}
+
+    def restore_state(self, d: dict) -> None:  # type: ignore[type-arg]
+        self._until = {s: datetime.fromisoformat(t) for s, t in d["until"].items()}
+        self.consecutive_losses = int(d["consecutive_losses"])
 
     def blocked(self, symbol: str, now: datetime) -> bool:
         until = self._until.get(symbol)

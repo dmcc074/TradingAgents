@@ -15,7 +15,9 @@ Fill model (Phase 4; deviations from spec 01 §7 are listed in the Gate 4 report
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from typing import Any
 
 from specs.schemas import FillRecord, PositionRecord, PositionSide
 from src.common.clock import Clock
@@ -44,12 +46,38 @@ class PaperExchange:
         self.cash = float(starting_equity)
         self._pos: dict[str, _Pos] = {}
         self._top: dict[str, BookSnapshot] = {}
-        self._resting: dict[str, tuple[OpenOrder, OrderPayload]] = {}
+        self._resting: dict[str, tuple[OpenOrder, OrderPayload | None]] = {}   # payload None after a restore
         self._acks: dict[str, OrderAck] = {}
         self._fills: list[FillRecord] = []
         self._drained = 0
         self._n = 0
         self.fail_legs: set[str] = set()       # test seam: injected rejections (02 §10)
+
+    # ------------------------------------------------------------------ restart state (02 §7.1)
+    def export_state(self) -> dict[str, Any]:
+        return {
+            "cash": self.cash, "fill_seq": self._n,
+            "positions": {s: {"qty": p.qty, "avg_px": p.avg_px,
+                              "opened_ts": p.opened_ts.isoformat() if isinstance(p.opened_ts, datetime) else None}
+                          for s, p in sorted(self._pos.items())},
+            "resting": [asdict(oo) for oo, _ in self._resting.values()],
+        }
+
+    def restore_state(self, d: dict[str, Any], *, min_fill_seq: int = 0) -> None:
+        """Restore into a FRESH exchange. ``min_fill_seq`` (from the journal) keeps fill ids unique even if the
+        saved state predates the last fills (crash window)."""
+        if self._fills or self._pos or self._resting:
+            raise RuntimeError("restore_state needs a fresh PaperExchange")
+        self.cash = float(d["cash"])
+        self._n = max(int(d["fill_seq"]), int(min_fill_seq))
+        self._drained = 0
+        for sym, p in d["positions"].items():
+            ts = p.get("opened_ts")
+            self._pos[sym] = _Pos(float(p["qty"]), float(p["avg_px"]), datetime.fromisoformat(ts) if ts else None)
+        for o in d["resting"]:
+            oo = OpenOrder(**o)
+            self._resting[oo.client_order_id] = (oo, None)
+            self._acks[oo.client_order_id] = OrderAck(oo.client_order_id, "accepted", 0.0, None)
 
     # ------------------------------------------------------------------ market data
     def on_book(self, snap: BookSnapshot) -> None:

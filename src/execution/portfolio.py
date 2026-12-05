@@ -91,6 +91,24 @@ class Portfolio:
         self.closed.append(trade)
         return trade
 
+    def export_state(self) -> dict[str, object]:
+        return {
+            "cash": self.cash, "marks": dict(sorted(self._marks.items())),
+            "positions": {s: {"qty": p.qty, "avg_px": p.avg_px, "fees": p.fees,
+                              "opened_ts": p.opened_ts.isoformat() if p.opened_ts else None,
+                              "stop_px": p.stop_px, "tp_px": p.tp_px} for s, p in sorted(self._pos.items())},
+        }
+
+    def restore_state(self, d: Mapping[str, object]) -> None:
+        if self._pos or self.closed:
+            raise RuntimeError("restore_state needs a fresh Portfolio")
+        self.cash = float(d["cash"])  # type: ignore[arg-type]
+        self._marks = {str(k): float(v) for k, v in dict(d["marks"]).items()}  # type: ignore[call-overload]
+        for sym, p in dict(d["positions"]).items():  # type: ignore[call-overload]
+            self._pos[sym] = _Pos(float(p["qty"]), float(p["avg_px"]), float(p["fees"]),
+                                  datetime.fromisoformat(p["opened_ts"]) if p["opened_ts"] else None,
+                                  p["stop_px"], p["tp_px"])
+
     def mark(self, marks: Mapping[str, float], now: datetime | None = None) -> None:
         self._marks.update({k: v for k, v in marks.items() if v and v > 0})
 

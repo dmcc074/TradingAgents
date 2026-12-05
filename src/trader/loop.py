@@ -106,7 +106,7 @@ class DecisionPipeline:
                  exchange: PaperExchange, portfolio: Portfolio, journal: Journal, mode: ModeController,
                  clock: Clock, wakeup: WakeupFilter, strategy: StrategyConfig, kill_switch: KillSwitch,
                  metrics: Metrics | None = None, feature_cfg: FeatureConfig | None = None,
-                 guard: CausalGuard | None = None) -> None:
+                 guard: CausalGuard | None = None, persist_state: bool = False) -> None:
         self.reflex, self.risk, self.orders, self.exchange = reflex, risk, orders, exchange
         self.portfolio, self.journal, self.mode, self.clock = portfolio, journal, mode, clock
         self.wakeup, self.strategy, self.kill_switch = wakeup, strategy, kill_switch
@@ -126,6 +126,17 @@ class DecisionPipeline:
         # none remains. "reflex" clears on a healthy Reflex answer; "preflight" and "unprotected" are sticky
         # (restart / operator review).
         self.degraded_reasons: set[str] = set()
+        # Restart state (02 §7.1): saved after fills, ladder changes and every bar close (off in offline replay).
+        self.persist_state = persist_state
+        self._last_persist: datetime | None = None
+
+    def persist(self) -> None:
+        if not self.persist_state:
+            return
+        from src.trader.state_store import capture
+
+        self.journal.save_state(self.clock.now(), capture(self))
+        self._last_persist = self.clock.now()
 
     # ------------------------------------------------------------------ DEGRADED bookkeeping
     def degrade(self, key: str, detail: str) -> None:
@@ -196,7 +207,8 @@ class DecisionPipeline:
         return out
 
     async def _sync_fills(self) -> None:
-        for fill in self.exchange.drain_fills():
+        fills = self.exchange.drain_fills()
+        for fill in fills:
             self.journal.write(fill)
             closed = self.portfolio.apply_fill(fill)
             if closed is None:
@@ -210,17 +222,24 @@ class DecisionPipeline:
                 self.risk.cooldowns.on_trade_closed(closed.symbol, tr.pnl, fill.ts)
             elif tr is not None:
                 tr.pnl = (tr.pnl or 0.0) + closed.pnl
+        if fills:
+            self.persist()
 
     async def _risk_tick(self) -> None:
         now = self.clock.now()
         self.portfolio.mark(self._marks(), now)
         view = self.portfolio.view()
         prev = self.risk.dd.tier
+        prev_hwm, prev_halt = self.risk.dd.hwm, self.risk.daily.halted_until()
         actions = self.risk.on_tick(view, now)
         if self.risk.dd.tier is not prev:
             self.journal.record_ladder_event(now, prev.value, self.risk.dd.tier.value, view.equity, self.risk.dd.hwm,
                                              self.risk.daily.day_start_equity)
         await self._apply(actions)
+        if (self.risk.dd.tier is not prev or self.risk.daily.halted_until() != prev_halt
+                or (self.risk.dd.hwm != prev_hwm
+                    and (self._last_persist is None or (now - self._last_persist).total_seconds() >= 5))):
+            self.persist()                                   # ladder changes at once; HWM-only at most every 5 s
         if self.mode.mode is Mode.PAUSED_DAILY and self.risk.daily.halted_until() is None:
             self.resume("daily loss pause released at 00:00 UTC")
         if self.kill_switch.is_tripped() and self.mode.mode is not Mode.HALTED:
@@ -297,6 +316,12 @@ class DecisionPipeline:
         self.syms[d.symbol].pending.append(_Pending(d, px, br.stop_frac, br.tp_frac, cost))
 
     async def on_bar_close(self, symbol: str, as_of: datetime) -> None:
+        try:
+            await self._on_bar_close(symbol, as_of)
+        finally:
+            self.persist()                                   # entries, cooldowns, open trades, sticky DEGRADED
+
+    async def _on_bar_close(self, symbol: str, as_of: datetime) -> None:
         st = self.syms[symbol]
         now = self.clock.now()
         self._resolve_labels(symbol)
@@ -387,4 +412,5 @@ class DecisionPipeline:
             self._escalate("risk_danger", Severity.CRITICAL, auth.symbol, auth.decision_id,
                            f"position without both protective orders: {report.detail}")
             self.degrade("unprotected", f"{auth.symbol} {report.detail}")
+            self.persist()
 

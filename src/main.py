@@ -2,6 +2,7 @@
 
     python -m src.main                 # paper trading on live public market data (default, the only mode)
     python -m src.main --print-config  # show the resolved, secret-free configuration and exit
+    python -m src.main --reset-state --confirm   # archive the saved restart state (ladder + paper account)
 
 EXECUTION_MODE defaults strictly to ``paper``: only the exact lowercase value "live" requests live, and live is
 refused in this build (no live exchange adapter until the operator selects a venue; live_guard always fails).
@@ -28,6 +29,9 @@ def main(argv: list[str] | None = None, *, env: Mapping[str, str] | None = None)
     ap = argparse.ArgumentParser(prog="python -m src.main", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--print-config", action="store_true", help="print the resolved configuration and exit")
+    ap.add_argument("--reset-state", action="store_true",
+                    help="archive and clear the saved restart state (needs --confirm); next start is a fresh account")
+    ap.add_argument("--confirm", action="store_true", help="confirm --reset-state")
     ap.add_argument("--log-level", default="INFO")
     args = ap.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):           # Windows cp1252 consoles must never crash on log text
@@ -49,10 +53,37 @@ def main(argv: list[str] | None = None, *, env: Mapping[str, str] | None = None)
             "jev_api_key_configured": bool(env.get("TYPESAFE_API_KEY")),
         }, indent=2))
         return 0
+    if args.reset_state:
+        return _reset_state(settings, confirm=args.confirm)
     logging.getLogger("ta").info("starting trader: EXECUTION_MODE=%s", settings.execution_mode.value)
     from src.trader.main import run
 
     return run(env, root)
+
+
+def _reset_state(settings, *, confirm: bool) -> int:
+    from datetime import datetime, timezone
+
+    from src.common.journal import Journal
+
+    if not confirm:
+        print("refusing: --reset-state discards the drawdown/daily-loss history and the paper account; "
+              "add --confirm", file=sys.stderr)
+        return 2
+    path = settings.data_dir / "journal.sqlite3"
+    if not path.is_file():
+        print(f"no journal at {path}: nothing to reset")
+        return 0
+    j = Journal(path)
+    j.start_sync()
+    try:
+        done = j.reset_state(datetime.now(timezone.utc))
+    finally:
+        j.close_sync()
+    print("saved restart state archived to trader_state_archive and cleared" if done else "no saved restart state")
+    if settings.kill_switch_path.exists():
+        print(f"note: the kill switch is still tripped ({settings.kill_switch_path}); remove it after review")
+    return 0
 
 
 if __name__ == "__main__":

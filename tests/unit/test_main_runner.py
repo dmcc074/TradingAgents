@@ -31,3 +31,24 @@ def test_live_request_is_refused_without_touching_the_network(monkeypatch: pytes
     monkeypatch.setattr(trader_main, "install_system_trust", boom)
     code = impl("src.main").main([], env={"EXECUTION_MODE": "live", "LIVE_TRADING_CONFIRMED": "true"})
     assert code == 3
+
+
+def test_reset_state_requires_confirm_and_archives(tmp_path, capsys) -> None:
+    import asyncio
+    from datetime import datetime, timezone
+
+    from src.common.journal import Journal
+    from src.main import main
+
+    env = {"TA_DATA_DIR": str(tmp_path)}
+    j = Journal(tmp_path / "journal.sqlite3")
+    asyncio.run(j.start())
+    j.save_state(datetime(2026, 12, 5, tzinfo=timezone.utc), {"version": 1})
+    j.close_sync()
+    assert main(["--reset-state"], env=env) == 2                 # no --confirm → refused, nothing changed
+    assert main(["--reset-state", "--confirm"], env=env) == 0
+    j.start_sync()
+    try:
+        assert j.load_state() is None and j.rows("SELECT COUNT(*) FROM trader_state_archive")[0][0] == 1
+    finally:
+        j.close_sync()

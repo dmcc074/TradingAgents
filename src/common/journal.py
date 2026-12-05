@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS outcomes (
     decision_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, as_of_ts TEXT NOT NULL, side TEXT NOT NULL,
     p_dir REAL NOT NULL, regime TEXT NOT NULL, label INTEGER NOT NULL, r_multiple REAL NOT NULL,
     origin TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS trader_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1), ts TEXT NOT NULL, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS trader_state_archive (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, saved_ts TEXT NOT NULL, reset_ts TEXT NOT NULL, json TEXT NOT NULL);
 """
 
 JournalRecord = SnapshotEnvelope | ReflexDecision | GateResult | EscalationEvent | FillRecord | ModeTransition
@@ -178,6 +182,45 @@ class Journal:
             count, total, lo, hi = row[0] + count, row[1] + total, min(row[2], lo), max(row[3], hi)
         self.db.execute("INSERT OR REPLACE INTO metrics VALUES (?,?,?,?,?,?,?,?)",
                         (name, labels, ts_bucket, count, total, lo, hi, last))
+
+    # ------------------------------------------------------------------ restart state (02 §7.1)
+    def save_state(self, ts: datetime, data: dict[str, Any]) -> None:
+        """Single-row, atomic upsert of the trader's restart state (ladder, paper account, brackets)."""
+        self.db.execute("INSERT OR REPLACE INTO trader_state VALUES (1, ?, ?)",
+                        (iso(ts), json.dumps(data, sort_keys=True)))
+
+    def load_state_json(self) -> str | None:
+        row = self.db.execute("SELECT json FROM trader_state WHERE id = 1").fetchone()
+        return None if row is None else str(row[0])
+
+    def load_state(self) -> dict[str, Any] | None:
+        raw = self.load_state_json()
+        return None if raw is None else json.loads(raw)
+
+    def reset_state(self, ts: datetime) -> bool:
+        """Operator reset: archive the saved state and clear it (the next start is a fresh account)."""
+        row = self.db.execute("SELECT ts, json FROM trader_state WHERE id = 1").fetchone()
+        if row is None:
+            return False
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute("INSERT INTO trader_state_archive(saved_ts, reset_ts, json) VALUES (?,?,?)",
+                            (row[0], iso(ts), row[1]))
+            self.db.execute("DELETE FROM trader_state WHERE id = 1")
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+        return True
+
+    def max_fill_seq(self, prefix: str) -> int:
+        """Highest numeric suffix of fill ids with ``prefix`` (fill ids must never be reused: fills are upserted)."""
+        n = 0
+        for (fid,) in self.db.execute("SELECT fill_id FROM fills WHERE fill_id LIKE ?", (prefix + "%",)):
+            tail = str(fid)[len(prefix):]
+            if tail.isdigit():
+                n = max(n, int(tail))
+        return n
 
     # ------------------------------------------------------------------ queries
     async def has_decision(self, symbol: str, as_of_ts: datetime) -> bool:

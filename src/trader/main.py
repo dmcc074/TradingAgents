@@ -35,6 +35,7 @@ from src.risk.limits import load_risk_limits
 from src.state.wakeup import WakeupFilter
 from src.trader.loop import DecisionPipeline
 from src.trader.preflight import run_preflight
+from src.trader.state_store import StateRestoreError, apply_restored_modes, load_and_restore
 
 log = logging.getLogger("ta.trader")
 BACKOFF_S = (1, 2, 5, 10, 30)
@@ -99,10 +100,23 @@ async def run_trader(settings: Settings, stop: asyncio.Event, *, env: Mapping[st
         symbols=symbols, reflex=reflex, risk=risk,
         orders=OrderManager(exchange, journal, clock, live_guard=None, stop_deadline_s=limits.stop_deadline_s),
         exchange=exchange, portfolio=Portfolio(equity0, exit_cost_frac=costs.exit_cost_frac), journal=journal, mode=mode, clock=clock,
-        wakeup=WakeupFilter(wcfg), strategy=settings.strategy, kill_switch=kill_switch, metrics=metrics)
+        wakeup=WakeupFilter(wcfg), strategy=settings.strategy, kill_switch=kill_switch, metrics=metrics,
+        persist_state=True)
+    try:
+        restored = await load_and_restore(pipeline)               # ladder + paper account survive restarts
+    except StateRestoreError as exc:
+        log.critical("refusing to start: %s", exc)
+        mode.transition(Mode.REFUSED, f"restart state: {exc}")
+        await client.aclose()
+        cache.close()
+        await journal.close()
+        return 2
+    for note in restored.notes if restored else ("no saved state: fresh paper account",):
+        log.info("%s", note)
     mode.transition(Mode.PAPER_RUNNING, "preflight ok" + (" (with warnings)" if report.degraded else ""))
     if report.degraded:
         pipeline.degrade("preflight", "warnings: " + ", ".join(c.name for c in report.checks if not c.ok))
+    apply_restored_modes(pipeline, restored)
 
     async def heartbeat() -> None:
         while not stop.is_set():
@@ -134,6 +148,10 @@ async def run_trader(settings: Settings, stop: asyncio.Event, *, env: Mapping[st
     finally:
         hb.cancel()
         await asyncio.gather(hb, return_exceptions=True)
+        try:
+            pipeline.persist()                                   # final save on clean shutdown
+        except Exception:  # noqa: BLE001 - never mask the original exit path
+            log.exception("final state save failed")
         await client.aclose()
         cache.close()
         await journal.close()

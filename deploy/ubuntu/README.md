@@ -15,5 +15,9 @@ Paper only. Live is unreachable in this build (no live venue adapter; `live_guar
    `sudo systemctl enable --now ta-recorder ta-trader ta-nightly.timer`
 6. Emergency stop: `touch /var/lib/tradingagents/KILL_SWITCH`. The trader flattens and HALTs within about
    1 s and is not auto-restarted (exit 1). Review the cause before removing the file.
+7. Restarts resume the saved ladder and paper account (`trader_state` in the journal). After a 15 % drawdown HALT,
+   or if the trader refuses to start because of its saved state (exit 2), review it and then run
+   `python -m src.main --reset-state --confirm` (it archives the old state; the next start is a fresh account).
+   Removing the kill-switch file alone does not reset a recorded HALT.
 
 The recorder needs no secrets and imports none of the trading stack (this is enforced by a test).

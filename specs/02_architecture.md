@@ -783,7 +783,7 @@ All writes are upserts, so restarts and replays are idempotent. Replay writes it
 | Clock | skew check every 10 min | — | > 500 ms → `DEGRADED` | — |
 | Daily loss (L8) | checked every tick | — | ≥ 3 % → flatten + `PAUSED_DAILY` → resume at next 00:00 UTC with new day-start equity | `ladder_events` |
 | Drawdown ladder (L8) | checked every tick | — | 5 % step-down · 10 % `REDUCE_ONLY` + Brain escalation · 15 % flatten + trip kill switch + `HALTED` | `ladder_events` |
-| Process restart | — | — | resume; `has_decision` prevents double decisions; positions from adapter; ladder HWM and day-start restored from journal | uuid5 `decision_id` |
+| Process restart | — | — | resume from the journal's single-row `trader_state` (saved after every fill, ladder change and bar close; HWM-only changes at most every 5 s): paper account + resting stop/TP, HWM + tier, day-start + daily pause, cooldowns, entries/day, open trades, sticky DEGRADED. Restored REDUCE_ONLY / PAUSED_DAILY are re-entered. **Refuse (exit 2)** on unreadable/unknown state, a recorded HALT, a portfolio/exchange mismatch or a position in an unconfigured symbol, until `python -m src.main --reset-state --confirm` (archives to `trader_state_archive`). A restored position without a stop → DEGRADED `unprotected`. `has_decision` prevents double decisions; paper fill ids continue from the journal's highest id | uuid5 `decision_id`; fill ids never reused |
 | Recorder disk | — | — | free space < 2 GB → status `degraded` + log; retention prunes oldest gz beyond `retention_days` | — |
 
 ### 7.2 First-class metrics
