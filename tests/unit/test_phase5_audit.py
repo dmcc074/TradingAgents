@@ -222,3 +222,21 @@ def test_engine_uses_its_own_limits_for_code_risk_state(tmp_path: Path) -> None:
     out = engine.authorize(make_decision(), make_envelope(),
                            impl("src.execution.portfolio").Portfolio(10_000.0).view(), book, Mode.PAPER_RUNNING)
     assert out.reason is ReasonCode.G8_RISK_STATE_CODE
+
+
+# ----------------------------------------------------------------------------- 7. cold start needs a positive net payoff
+def _cold(stop: float, tp: float, cost: float):
+    from specs.schemas import DrawdownTier, RiskLimits
+    k, lim = impl("src.risk.kelly"), impl("src.risk.limits")
+    return k.size_position(p_cal=None, b=k.payoff_ratio(stop, tp, cost), stop_frac=stop, cost_frac=cost,
+                           equity=10_000.0, price=100.0, lot_size=0.001, min_notional=10.0, gross_used=0.0,
+                           eff=lim.effective_limits(RiskLimits(), DrawdownTier.NONE), edge_buffer=0.03,
+                           cold_start_paper_risk=0.001)
+
+
+def test_cold_start_refuses_a_take_profit_that_cannot_cover_costs() -> None:
+    from specs.schemas import ReasonCode
+    # uk_spot_market: 160 bp round trip; ATR-based stop 42 bp → TP 84 bp nets −76 bp even when it is HIT
+    assert _cold(0.0042, 0.0084, 0.0162).reject is ReasonCode.G11_NO_EDGE
+    assert _cold(0.0080, 0.0160, 0.0162).reject is ReasonCode.G11_NO_EDGE        # TP − cost < 0 still
+    assert _cold(0.0100, 0.0200, 0.0162).reject is None                          # TP nets +38 bp → may trade

@@ -41,7 +41,8 @@ async def _world(tmp_path: Path, *, starting: float = 10_000.0, symbols=("BTC", 
 
     settings = cfg.load_settings({}, tmp_path)
     lim = RiskLimits()
-    prof = CostScenario(name="uk_spot_market", venue_kind="spot", maker_bp=40, taker_bp=80, entry_liquidity="taker",
+    # a limit-entry spot profile whose take-profit clears the round trip, so cold-start entries are allowed
+    prof = CostScenario(name="uk_spot_limit", venue_kind="spot", maker_bp=10, taker_bp=20, entry_liquidity="maker",
                         source_url="https://www.kraken.com/pro/fees", retrieved="2026-12-05")
     costs = costs_mod.CostModel(prof)
     clock = clock_mod.ReplayClock(NOW)

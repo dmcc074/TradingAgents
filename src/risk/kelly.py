@@ -52,6 +52,10 @@ def size_position(*, p_cal: float | None, b: float, stop_frac: float, cost_frac:
     if p_cal is None:
         if cold_start_paper_risk is None:
             return _reject(ReasonCode.G11_NOT_CALIBRATED)
+        # Without p_cal the only checkable edge is the payoff itself: a take-profit that does not cover the round
+        # trip (b ≤ 0) loses even when it is hit. Calibration data does not need these trades (shadow labels).
+        if b <= 0:
+            return _reject(ReasonCode.G11_NO_EDGE)
         target = min(cold_start_paper_risk, eff.max_risk_per_trade)
     else:
         k = kelly_fraction(p_cal, b)
