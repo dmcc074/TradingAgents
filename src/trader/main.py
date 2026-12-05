@@ -34,7 +34,8 @@ from src.risk.kill_switch import KillSwitch
 from src.risk.limits import load_risk_limits
 from src.state.wakeup import WakeupFilter
 from src.trader.loop import DecisionPipeline
-from src.trader.preflight import run_preflight
+from src.trader.clock_monitor import ClockSkewMonitor
+from src.trader.preflight import apply_preflight_warnings, measure_clock_skew_ms, run_preflight
 from src.trader.state_store import StateRestoreError, apply_restored_modes, load_and_restore
 
 log = logging.getLogger("ta.trader")
@@ -114,8 +115,7 @@ async def run_trader(settings: Settings, stop: asyncio.Event, *, env: Mapping[st
     for note in restored.notes if restored else ("no saved state: fresh paper account",):
         log.info("%s", note)
     mode.transition(Mode.PAPER_RUNNING, "preflight ok" + (" (with warnings)" if report.degraded else ""))
-    if report.degraded:
-        pipeline.degrade("preflight", "warnings: " + ", ".join(c.name for c in report.checks if not c.ok))
+    apply_preflight_warnings(pipeline, report)
     apply_restored_modes(pipeline, restored)
 
     async def heartbeat() -> None:
@@ -125,6 +125,10 @@ async def run_trader(settings: Settings, stop: asyncio.Event, *, env: Mapping[st
             await metrics.flush(journal, clock.now())
 
     hb = asyncio.create_task(heartbeat())
+    clock_mon = ClockSkewMonitor(measure_clock_skew_ms, pipeline)
+    # preflight just measured: re-check soon if it was bad, else on the normal 10-minute cadence
+    first = clock_mon.retry_s if "clock" in pipeline.degraded_reasons else clock_mon.interval_s
+    cm = asyncio.create_task(clock_mon.run(stop, first_delay_s=first))
     attempt = 0
     try:
         while not stop.is_set() and mode.mode is not Mode.HALTED:
@@ -147,7 +151,8 @@ async def run_trader(settings: Settings, stop: asyncio.Event, *, env: Mapping[st
                 pass
     finally:
         hb.cancel()
-        await asyncio.gather(hb, return_exceptions=True)
+        cm.cancel()
+        await asyncio.gather(hb, cm, return_exceptions=True)
         try:
             pipeline.persist()                                   # final save on clean shutdown
         except Exception:  # noqa: BLE001 - never mask the original exit path

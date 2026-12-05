@@ -820,8 +820,9 @@ All writes are upserts, so restarts and replays are idempotent. Replay writes it
 
 - `entries_allowed` is true only in PAPER_RUNNING / LIVE_RUNNING, and also requires drawdown tier ≤ STEP_DOWN.
 - In REDUCE_ONLY, protective orders and reduce-only exits still run.
-- DEGRADED is reason-tracked (Phase 5 audit): `reflex` (≥ 3 consecutive fallbacks), `preflight` (any non-critical
-  preflight warning), `unprotected` (an entry left without stop + TP whose flatten also failed). The mode returns to
+- DEGRADED is reason-tracked (Phase 5 audit): `reflex` (≥ 3 consecutive fallbacks), `clock` (|skew| > 500 ms or
+  unmeasurable; re-checked every 10 min while healthy and every 60 s while degraded, and cleared without a restart
+  once the clock is fixed), `preflight` (any other non-critical preflight warning), `unprotected` (an entry left without stop + TP whose flatten also failed). The mode returns to
   running only when no reason remains. `reflex` clears on the next non-fallback answer; while it is the ONLY reason
   the wake-up filter fires a heartbeat-only **Reflex probe** (otherwise nothing would ever call Reflex again — a
   deadlock). `preflight` and `unprotected` are sticky until restart / operator review. Leaving PAUSED_DAILY lands

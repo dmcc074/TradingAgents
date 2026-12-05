@@ -43,6 +43,18 @@ class PreflightReport:
         return any(not c.ok for c in self.checks)
 
 
+def apply_preflight_warnings(pipeline: Any, report: PreflightReport) -> None:
+    """Map failed non-critical checks to DEGRADED reasons. Clock skew gets its own RECOVERABLE reason ("clock",
+    cleared by the periodic ClockSkewMonitor); every other warning is "preflight" (sticky until restart)."""
+    failed = [c for c in report.checks if not c.ok]
+    clock = [c for c in failed if c.name == "clock_skew"]
+    other = [c for c in failed if c.name != "clock_skew"]
+    if clock:
+        pipeline.degrade("clock", clock[0].detail)
+    if other:
+        pipeline.degrade("preflight", "warnings: " + ", ".join(c.name for c in other))
+
+
 async def measure_clock_skew_ms(info_url: str = INFO_URL, coin: str = "BTC") -> float:
     """Local clock minus exchange clock (ms), using the l2Book 'time' and half the round trip."""
     import httpx
@@ -93,7 +105,8 @@ async def run_preflight(settings: Settings, *, jev_client: Any | None = None, ne
             skew = await measure_clock_skew_ms()
             ok = abs(skew) <= MAX_SKEW_MS
             checks.append(Check("clock_skew", ok, f"local - exchange = {skew:+.0f} ms"
-                                + ("" if ok else " (> 500 ms: resync the system clock; trader runs DEGRADED)")))
+                                + ("" if ok else " (> 500 ms: resync the system clock; trader runs DEGRADED "
+                                                  "until the periodic check sees it fixed)")))
         except Exception as exc:  # noqa: BLE001
             checks.append(Check("clock_skew", False, f"could not measure: {exc!r}"))
     if jev_client is not None:
