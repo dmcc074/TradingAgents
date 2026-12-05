@@ -176,3 +176,20 @@ def test_kill_switch_not_armed_when_parent_missing(tmp_path: Path) -> None:
     errors = impl("src.common.errors")
     with pytest.raises(errors.KillSwitchError):
         impl("src.risk.kill_switch").KillSwitch(tmp_path / "missing" / "KILL_SWITCH").check_armed()
+
+
+# ----------------------------------------------------------------------------- loss streaks (Phase 4 regression)
+def test_loss_streak_pauses_then_releases_instead_of_deadlocking() -> None:
+    cb = impl("src.risk.circuit_breakers")
+    from specs.schemas import RiskState
+
+    lim = RiskLimits()
+    cd = cb.CooldownTracker(lim)
+    t = D1
+    for i in range(lim.consecutive_loss_pause_n):
+        cd.on_trade_closed("BTC", -1.0, t + timedelta(minutes=i))
+    end = t + timedelta(minutes=lim.consecutive_loss_pause_n - 1)
+    assert cd.blocked("BTC", end + timedelta(minutes=lim.consecutive_loss_pause_min - 1))
+    assert not cd.blocked("BTC", end + timedelta(minutes=lim.consecutive_loss_pause_min + 1))
+    assert cd.consecutive_losses == 0
+    assert cb.code_risk_state(DrawdownTier.NONE, 0.0, False) is RiskState.SAFE

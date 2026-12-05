@@ -1,0 +1,5 @@
+# Public market-data recorder (L9). Needs no secrets.
+[recorder]
+coins = ["BTC", "ETH"]
+data_dir = "data"
+status_every_s = 30

@@ -1,0 +1,13 @@
+[Unit]
+Description=TradingAgents nightly post-mortem (writes only candidates/ and reports/)
+
+[Service]
+Type=oneshot
+User=ta
+WorkingDirectory=/opt/tradingagents
+ExecStart=/opt/tradingagents/.venv/bin/python -m src.review.nightly_postmortem --journal /var/lib/tradingagents/data/journal.sqlite3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/var/lib/tradingagents
+ReadWritePaths=/opt/tradingagents/candidates /opt/tradingagents/reports

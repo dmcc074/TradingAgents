@@ -1,0 +1,8 @@
+# Strategy parameters (code-owned). cost_profile and allow_short_perps come from the environment
+# (TA_COST_PROFILE, ALLOW_SHORT_PERPS), never from this file.
+[strategy]
+stop_atr_mult = 1.5
+stop_min_bp = 25.0
+stop_max_bp = 250.0
+tp_stop_ratio = 2.0
+horizon_bars = 12

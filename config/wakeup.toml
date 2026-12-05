@@ -1,0 +1,11 @@
+# Deterministic wake-up filter (L3). [DEFAULT] values; tuned only via candidates/ + approval.
+[wakeup]
+ret_sigma_mult = 1.5
+vol_z = 2.0
+rv_ratio_low = 0.7
+rv_ratio_high = 1.5
+obi_shift = 0.30
+depth_thin = 0.7
+fund_z = 2.0
+oi_d1h_pct = 2.0
+heartbeat_min = 60

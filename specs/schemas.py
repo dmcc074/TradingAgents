@@ -351,7 +351,7 @@ class ReflexDecision(BaseModel):
     symbol: Annotated[str, Field(min_length=1, max_length=32)]
     as_of_ts: AwareDatetime
     decision_ts: AwareDatetime
-    source: Literal["jev", "rule_baseline", "fallback"]
+    source: Literal["jev", "rule_baseline", "random_control", "fallback"]   # only "jev" may trade (gate G2)
     model_id: str | None
     fallback_reason: FallbackReason | None = None
     regime: Regime
@@ -463,7 +463,7 @@ class ModeTransition(BaseModel):
 class RawEvent(BaseModel):
     model_config = STRICT
     source: Literal["hyperliquid", "binance", "kraken", "synthetic"]
-    channel: Literal["l2Book", "trades", "candle", "assetCtx", "gap"]
+    channel: Literal["l2Book", "bbo", "trades", "candle", "assetCtx", "gap"]   # bbo: measured ~3/s vs l2Book ~1/10 s
     symbol: str
     event_ts: AwareDatetime
     recv_ts: AwareDatetime
@@ -646,6 +646,8 @@ class CalibrationArtifact(BaseModel):
         return self
 
 
-def max_staleness(group: Literal["book", "trades", "ctx"]) -> timedelta:
-    """Spec 01 §4.3 rule 8."""
-    return {"book": timedelta(seconds=5), "trades": timedelta(seconds=5), "ctx": timedelta(seconds=120)}[group]
+def max_staleness(group: Literal["book", "depth", "trades", "ctx"]) -> timedelta:
+    """Spec 01 §4.3 rule 8. 'book' = top of book (bbo, ~3 updates/s); 'depth' = L5 book (Hyperliquid pushes
+    l2Book only every ~10 s, measured 2026-12-05) [DEFAULT 15 s]."""
+    return {"book": timedelta(seconds=5), "depth": timedelta(seconds=15), "trades": timedelta(seconds=5),
+            "ctx": timedelta(seconds=120)}[group]

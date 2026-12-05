@@ -274,7 +274,7 @@ def client_order_id(decision_id: UUID, leg: Literal["entry", "stop", "tp", "exit
 
 # errors.py — all subclass TAError
 TAError · ConfigError · ClockRegression · CausalityViolation · SnapshotInvalid · TokenBudgetExceeded(SnapshotInvalid)
-MalformedReflexResponse · LiveGuardError · KillSwitchError · ReconciliationMismatch · OrderRejected · BackpressureOverflow
+MalformedReflexResponse · LiveGuardError · KillSwitchError · ReconciliationMismatch · OrderRejected · BackpressureOverflow · DataIntegrityError (Phase 4: corrupt/tampered event file — sha256 sidecar mismatch)
 
 # config.py
 def project_root() -> Path: ...                                         # dir containing pyproject.toml
@@ -592,7 +592,8 @@ class DailyLossMonitor:
 class CooldownTracker:
     def on_trade_closed(self, symbol: str, pnl: float, closed_ts: datetime) -> None: ...
     def blocked(self, symbol: str, now: datetime) -> bool: ...
-def code_risk_state(tier: DrawdownTier, daily_loss_frac: float, degraded: bool, consecutive_losses: int) -> RiskState: ...
+def code_risk_state(tier: DrawdownTier, daily_loss_frac: float, degraded: bool) -> RiskState: ...
+#   Phase 4: no loss-streak term (it deadlocked entries); streaks → CooldownTracker pause (N losses → pause, streak reset)
 
 # engine.py
 class RiskEngine:
@@ -709,6 +710,21 @@ def write_candidate(name: str, content: str, *, candidates_dir: Path) -> Path: .
 ```
 
 ---
+
+### 5.9 Phase 4 contract additions (Gate 4)
+
+- `RawEvent.channel` adds `"bbo"`. Measured on 2026-12-05: Hyperliquid `l2Book` arrives about every 10 s and `bbo` about 3/s. Top of book, spread, stop triggers and paper touch prices use `bbo` (staleness group `book`, 5 s). OBI and depth use `l2Book` (new group `depth`, 15 s). Feature names are `"<group>:<block>.<field>"`.
+- `ReflexDecision.source` adds `"random_control"` (seeded control arm). `GateContext.allowed_sources` (default `{"jev"}`) lets offline replays admit control arms. `RiskEngine` raises `ConfigError` if LIVE is configured with anything but `{"jev"}`.
+- `FeatureConfig.min_warmup_bars = 49` (r_4h computable) and `min_1m_bars = 31`. Longer windows use the history available, capped at their nominal length.
+- `code_risk_state` drops the loss-streak term, which deadlocked entries. Streaks use `CooldownTracker`'s time-boxed pause, which resets the streak.
+- The journal adds `outcomes(decision_id, symbol, as_of_ts, side, p_dir, regime, label, r_multiple, origin)`. These are shadow bracket labels for every directional decision, resolved only from bars that have already closed, and they feed `review/nightly_postmortem.py`.
+- The Reflex adapters behind `ReflexClient` are:
+  - `JevReflex` (production);
+  - `DeterministicMockClient` (a network-free `system_one` transport that runs the full Jev path);
+  - `cached_replay_reflex` (answers only from the response cache);
+  - `RuleBaselineReflex`;
+  - `RandomReflex`.
+- The vendor-confidence consistency tolerance is 0.02, not spec 01's 1e-3, because Jev rounds probabilities to 2 dp.
 
 ## 6. Data Model
 

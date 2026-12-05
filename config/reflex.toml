@@ -1,0 +1,17 @@
+# Jev Reflex (L4-L6). The model id is PINNED; aliases such as jev-latest are rejected by the schema.
+[reflex]
+model_id = "jev-1.14.0"
+k = 5
+min_ok = 3
+per_call_timeout_s = 1.2
+budget_s = 1.5
+max_state_tokens = 360
+
+[mapper]
+crisis_p = 0.25
+toxic_noul = 0.30
+setup_quantile = 0.60
+danger_p = 0.25
+caution_plus_danger_p = 0.50
+min_direction_consensus = 0.8
+max_direction_pmax_std = 0.08

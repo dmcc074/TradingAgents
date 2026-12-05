@@ -1,0 +1,4 @@
+# Paper trader. EXECUTION_MODE defaults to paper; live is unreachable in this build.
+[trader]
+symbols = ["BTC", "ETH"]
+starting_equity = 10000.0   # paper account, quote currency

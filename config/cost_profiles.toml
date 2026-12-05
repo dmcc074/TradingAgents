@@ -1,0 +1,33 @@
+# Cost profiles (L2, specs/02_architecture.md ADR-0007). Lowest fee tier. Retrieved 2026-12-05.
+# Never edit numbers here without a primary source URL and retrieval date.
+
+[profile.uk_spot_limit]
+venue_kind = "spot"
+maker_bp = 40.0          # Kraken spot Tier 1 ($0+) maker 0.40 %
+taker_bp = 80.0          # Kraken spot Tier 1 ($0+) taker 0.80 %
+entry_liquidity = "maker"
+exit_liquidity = "taker" # conservative: stops and TP priced as taker
+slippage_bp = 1.0        # [DEFAULT] per side
+source_url = "https://www.kraken.com/pro/fees"
+retrieved = "2026-12-05"
+
+[profile.uk_spot_market]
+venue_kind = "spot"
+maker_bp = 40.0
+taker_bp = 80.0
+entry_liquidity = "taker"
+exit_liquidity = "taker"
+slippage_bp = 1.0        # [DEFAULT]
+source_url = "https://www.kraken.com/pro/fees"
+retrieved = "2026-12-05"
+
+[profile.perps]          # UK: Professional Clients only (spec 01 §2.1)
+venue_kind = "perp"
+maker_bp = 2.0           # Kraken futures Tier 1 maker 0.02 %
+taker_bp = 5.0           # Kraken futures Tier 1 taker 0.05 %
+entry_liquidity = "taker"
+exit_liquidity = "taker"
+slippage_bp = 1.0        # [DEFAULT]
+funding_interval_s = 3600
+source_url = "https://www.kraken.com/pro/fees"
+retrieved = "2026-12-05"

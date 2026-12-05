@@ -306,6 +306,7 @@
       "enum": [
         "jev",
         "rule_baseline",
+        "random_control",
         "fallback"
       ],
       "title": "Source",

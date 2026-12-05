@@ -1,0 +1,16 @@
+# Hard risk limits (L8). The ladder values are locked by validators in specs/schemas.py:RiskLimits;
+# a value outside the locked envelope makes the trader refuse to start. Changes go through candidates/ + approval.
+[risk]
+daily_loss_limit = 0.03
+dd_step_down = 0.05
+dd_reduce_only = 0.10
+dd_halt = 0.15
+step_down_clear_below = 0.03
+kelly_multiplier = 0.25
+step_down_kelly_multiplier = 0.125
+max_risk_per_trade = 0.005
+confidence_gate = 0.80
+escalation_confidence = 0.60
+min_setup_quality = 2
+max_spread_bp = 3.0
+cold_start_paper_risk = 0.001

@@ -1,0 +1,20 @@
+[Unit]
+Description=TradingAgents public market-data recorder (no secrets)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ta
+WorkingDirectory=/opt/tradingagents
+ExecStart=/opt/tradingagents/.venv/bin/python -m src.recorder --config config/recorder.toml --data /var/lib/tradingagents/data
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/tradingagents
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

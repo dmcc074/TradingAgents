@@ -4,3 +4,7 @@ __pycache__/
 KILL_SWITCH
 .agenkit/memory/codemap.json
 .agenkit/memory/manifest.json
+
+# runtime outputs (recorder DBs, Jev response cache, reports)
+data/
+reports/

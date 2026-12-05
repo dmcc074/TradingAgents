@@ -1,0 +1,25 @@
+[Unit]
+Description=TradingAgents paper trader (EXECUTION_MODE=paper)
+After=network-online.target ta-recorder.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ta
+WorkingDirectory=/opt/tradingagents
+# 0600, owned by ta: TYPESAFE_API_KEY, TA_DATA_DIR=/var/lib/tradingagents/data, KILL_SWITCH_PATH=/var/lib/tradingagents/KILL_SWITCH
+EnvironmentFile=/etc/tradingagents/trader.env
+Environment=EXECUTION_MODE=paper
+ExecStart=/opt/tradingagents/.venv/bin/python -m src.main
+# exit 1 = HALTED (kill switch / 15 % drawdown): do NOT auto-restart; operator review required
+Restart=on-failure
+RestartPreventExitStatus=1 2 3
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/tradingagents /opt/tradingagents/candidates /opt/tradingagents/reports
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
