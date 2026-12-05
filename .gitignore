@@ -1,0 +1,6 @@
+.env
+.venv/
+__pycache__/
+KILL_SWITCH
+.agenkit/memory/codemap.json
+.agenkit/memory/manifest.json

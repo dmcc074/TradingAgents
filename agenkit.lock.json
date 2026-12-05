@@ -1,0 +1,11 @@
+{
+  "kits": {
+    "engineering-kit": {
+      "version": "2.2.0",
+      "harnesses": [
+        "claude-code"
+      ],
+      "installedAt": "2026-12-05T02:24:00.274Z"
+    }
+  }
+}
