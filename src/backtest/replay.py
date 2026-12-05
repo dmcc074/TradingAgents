@@ -103,7 +103,7 @@ async def run_replay(files: Sequence[Path], reflex: ReflexClient, *, profile: Co
         pipeline = DecisionPipeline(
             symbols=list(symbols) if symbols else _symbols(files), reflex=reflex, risk=risk,
             orders=OrderManager(exchange, journal, clock, live_guard=None, stop_deadline_s=limits.stop_deadline_s),
-            exchange=exchange, portfolio=Portfolio(starting_equity), journal=journal, mode=mode, clock=clock,
+            exchange=exchange, portfolio=Portfolio(starting_equity, exit_cost_frac=costs.exit_cost_frac), journal=journal, mode=mode, clock=clock,
             wakeup=WakeupFilter(wakeup_cfg or WakeupConfig()), strategy=strategy, kill_switch=kill_switch,
             metrics=Metrics(), feature_cfg=feature_cfg)
         first = True

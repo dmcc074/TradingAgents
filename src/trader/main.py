@@ -98,11 +98,11 @@ async def run_trader(settings: Settings, stop: asyncio.Event, *, env: Mapping[st
     pipeline = DecisionPipeline(
         symbols=symbols, reflex=reflex, risk=risk,
         orders=OrderManager(exchange, journal, clock, live_guard=None, stop_deadline_s=limits.stop_deadline_s),
-        exchange=exchange, portfolio=Portfolio(equity0), journal=journal, mode=mode, clock=clock,
+        exchange=exchange, portfolio=Portfolio(equity0, exit_cost_frac=costs.exit_cost_frac), journal=journal, mode=mode, clock=clock,
         wakeup=WakeupFilter(wcfg), strategy=settings.strategy, kill_switch=kill_switch, metrics=metrics)
     mode.transition(Mode.PAPER_RUNNING, "preflight ok" + (" (with warnings)" if report.degraded else ""))
     if report.degraded:
-        mode.transition(Mode.DEGRADED, "preflight warnings: " + ", ".join(c.name for c in report.checks if not c.ok))
+        pipeline.degrade("preflight", "warnings: " + ", ".join(c.name for c in report.checks if not c.ok))
 
     async def heartbeat() -> None:
         while not stop.is_set():

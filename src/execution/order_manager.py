@@ -92,9 +92,13 @@ class OrderManager:
             return ExecutionReport(auth.decision_id, True, qty, px, False, False, flat, "stop placement failed")
         tp_ok = await self._protect(OrderPayload.protective(auth, "tp", qty=qty))
         if not tp_ok:
-            await self.adapter.cancel(client_order_id(auth.decision_id, "stop"))
+            # Flatten FIRST; the stop is cancelled only once the position is gone. Cancelling it first would leave
+            # the position naked if the flatten then failed.
             flat = await self._flatten_entry(auth, qty, px)
-            self._escalate("stop_missing", auth, "take-profit not placed → flattened (L7)")
+            if flat:
+                await self.adapter.cancel(client_order_id(auth.decision_id, "stop"))
+            self._escalate("stop_missing", auth, "take-profit not placed → flattened (L7)" if flat
+                           else "take-profit not placed AND flatten failed; stop left in place")
             return ExecutionReport(auth.decision_id, True, qty, px, True, False, flat, "tp placement failed")
         return ExecutionReport(auth.decision_id, True, qty, px, True, True, False)
 

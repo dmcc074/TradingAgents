@@ -122,6 +122,26 @@ class DecisionPipeline:
         self.causality_violations = 0
         self.invalid_snapshots = 0
         self._consecutive_fallbacks = 0
+        # Why the process is DEGRADED. Each cause clears independently; the mode returns to running only when
+        # none remains. "reflex" clears on a healthy Reflex answer; "preflight" and "unprotected" are sticky
+        # (restart / operator review).
+        self.degraded_reasons: set[str] = set()
+
+    # ------------------------------------------------------------------ DEGRADED bookkeeping
+    def degrade(self, key: str, detail: str) -> None:
+        self.degraded_reasons.add(key)
+        if self.mode.mode in _RUNNING:
+            self.mode.try_transition(Mode.DEGRADED, f"{key}: {detail}")
+
+    def clear_degraded(self, key: str, detail: str) -> None:
+        self.degraded_reasons.discard(key)
+        if self.mode.mode is Mode.DEGRADED and not self.degraded_reasons:
+            self.mode.try_transition(self.mode.running_mode, detail)
+
+    def resume(self, detail: str) -> None:
+        """Leave a pause (e.g. PAUSED_DAILY); land in DEGRADED, not running, if a degrade cause remains."""
+        if self.mode.try_transition(self.mode.running_mode, detail) and self.degraded_reasons:
+            self.mode.try_transition(Mode.DEGRADED, "still degraded: " + ", ".join(sorted(self.degraded_reasons)))
 
     # ------------------------------------------------------------------ events
     async def on_event(self, ev: RawEvent) -> None:
@@ -202,7 +222,7 @@ class DecisionPipeline:
                                              self.risk.daily.day_start_equity)
         await self._apply(actions)
         if self.mode.mode is Mode.PAUSED_DAILY and self.risk.daily.halted_until() is None:
-            self.mode.try_transition(self.mode.running_mode, "daily loss pause released at 00:00 UTC")
+            self.resume("daily loss pause released at 00:00 UTC")
         if self.kill_switch.is_tripped() and self.mode.mode is not Mode.HALTED:
             await self.orders.flatten_all("kill switch tripped")
             await self._sync_fills()
@@ -272,7 +292,8 @@ class DecisionPipeline:
             return
         br = compute_bracket(d.direction, px, float(env.model_snapshot.vol.atr_bp), self.strategy)
         cost = self.risk.costs.round_trip_cost_frac(funding_8h_bp=env.model_snapshot.deriv.fund_8h_bp,
-                                                    horizon_s=self.strategy.horizon_bars * DECISION_INTERVAL_S)
+                                                    horizon_s=self.strategy.horizon_bars * DECISION_INTERVAL_S,
+                                                    side=d.direction)
         self.syms[d.symbol].pending.append(_Pending(d, px, br.stop_frac, br.tp_frac, cost))
 
     async def on_bar_close(self, symbol: str, as_of: datetime) -> None:
@@ -300,7 +321,8 @@ class DecisionPipeline:
         minutes = None if st.last_call is None else (as_of - st.last_call).total_seconds() / 60
         wctx = WakeContext(mode=self.mode.mode, in_position=tr is not None,
                            cooldown_active=self.risk.cooldowns.blocked(symbol, now), minutes_since_last_call=minutes,
-                           last_rv_ratio=st.last_rv_ratio, r5m_sigma_bp=st.fe.r5m_sigma_bp(as_of))
+                           last_rv_ratio=st.last_rv_ratio, r5m_sigma_bp=st.fe.r5m_sigma_bp(as_of),
+                           reflex_probe=self.mode.mode is Mode.DEGRADED and self.degraded_reasons == {"reflex"})
         wake = self.wakeup.should_wake(env, wctx)
         self.journal.record_wake(symbol, as_of, wake.wake, wake.triggers)
         self.snapshots.append(SnapshotSummary(env.snapshot_id, symbol, as_of,
@@ -319,12 +341,12 @@ class DecisionPipeline:
             self._consecutive_fallbacks += 1
             self._escalate("fallback", Severity.WARN, symbol, decision.decision_id,
                            decision.fallback_reason.value if decision.fallback_reason else "fallback")
-            if self._consecutive_fallbacks >= 3 and self.mode.mode in _RUNNING:
-                self.mode.try_transition(Mode.DEGRADED, "≥ 3 consecutive Reflex fallbacks")
+            if self._consecutive_fallbacks >= 3:
+                self.degrade("reflex", "≥ 3 consecutive Reflex fallbacks")
         else:
             self._consecutive_fallbacks = 0
-            if self.mode.mode is Mode.DEGRADED:
-                self.mode.try_transition(self.mode.running_mode, "Reflex healthy again")
+            if "reflex" in self.degraded_reasons:
+                self.clear_degraded("reflex", "Reflex healthy again")
         st = self.syms[symbol]
         book = self.exchange.top(symbol) or st.fe.top.latest()
         if book is None:
@@ -360,4 +382,9 @@ class DecisionPipeline:
         await self._sync_fills()
         if report.entry_filled and self.portfolio.view().position(auth.symbol) is not None:
             self.portfolio.set_bracket(auth.symbol, auth.stop_px, auth.tp_px)
+        if report.entry_filled and not report.flattened and not (report.stop_ok and report.tp_ok):
+            # L7 violated and the flatten failed: no new entries until an operator has looked (02 §7).
+            self._escalate("risk_danger", Severity.CRITICAL, auth.symbol, auth.decision_id,
+                           f"position without both protective orders: {report.detail}")
+            self.degrade("unprotected", f"{auth.symbol} {report.detail}")
 

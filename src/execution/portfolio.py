@@ -44,9 +44,14 @@ class PortfolioView:
 
 
 class Portfolio:
-    def __init__(self, starting_cash: float) -> None:
+    def __init__(self, starting_cash: float, *, exit_cost_frac: float = 0.0) -> None:
+        """``exit_cost_frac`` (exit fee + slippage) makes ``equity`` the LIQUIDATION value the L8 ladder must see;
+        marking at the mid alone understates drawdown and daily loss by the cost of getting out."""
         if starting_cash <= 0:
             raise ValueError("starting cash must be positive")
+        if not 0.0 <= exit_cost_frac < 1.0:
+            raise ValueError("exit_cost_frac must be in [0, 1)")
+        self.exit_cost_frac = exit_cost_frac
         self.cash = float(starting_cash)
         self._pos: dict[str, _Pos] = {}
         self._marks: dict[str, float] = {}
@@ -94,7 +99,7 @@ class Portfolio:
         equity, gross = self.cash, 0.0
         for sym, p in sorted(self._pos.items()):
             mark = self._marks.get(sym, p.avg_px)
-            equity += p.qty * mark
+            equity += p.qty * mark - abs(p.qty) * mark * self.exit_cost_frac
             gross += abs(p.qty) * mark
             positions.append(PositionRecord(symbol=sym, side=PositionSide.LONG if p.qty > 0 else PositionSide.SHORT,
                                             qty=abs(p.qty), entry_px=p.avg_px, stop_px=p.stop_px, tp_px=p.tp_px,

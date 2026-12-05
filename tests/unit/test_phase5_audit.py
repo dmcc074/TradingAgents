@@ -1,0 +1,174 @@
+"""Phase 5 adversarial-audit regressions (each test fails on the Gate 4 build).
+
+1. DEGRADED deadlock: DEGRADED suppressed every wake-up, so the Reflex-recovery path could never run; and a
+   preflight-caused DEGRADED would have been cleared by an unrelated healthy Reflex answer.
+2. Take-profit failure cancelled the stop BEFORE flattening: a failed flatten left the position naked.
+3. An entry left without both protective orders (and not flattened) must stop new entries (sticky DEGRADED).
+4. L8 equity must be the liquidation value (mark − exit fee − slippage), not the mid.
+5. Perp funding cost must be side-aware; unknown side → conservative |funding|.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from specs.schemas import CostScenario, Direction, ExecutionMode, FillRecord, Mode, StrategyConfig, WakeupConfig
+from tests.conftest import T0, TYPICAL_SNAPSHOT, decision_id, impl, make_envelope, snapshot_from
+from tests.unit.risk.test_sl_tp_mandatory import FakeAdapter, _auth, _manager
+
+
+# ----------------------------------------------------------------------------- 1. DEGRADED reasons + probe
+def _pipeline(**over: Any):
+    loop, mode_mod, clock_mod = impl("src.trader.loop"), impl("src.execution.mode"), impl("src.common.clock")
+    clock = clock_mod.ReplayClock(T0)
+    mode = mode_mod.ModeController(ExecutionMode.PAPER, None, clock)
+    mode.transition(Mode.PREFLIGHT, "test")
+    mode.transition(Mode.PAPER_RUNNING, "test")
+    kw: dict[str, Any] = dict(symbols=[], reflex=None, risk=None, orders=None, exchange=None, portfolio=None,
+                              journal=_NullJournal(), mode=mode, clock=clock, wakeup=None, strategy=StrategyConfig(),
+                              kill_switch=None)
+    kw.update(over)
+    return loop.DecisionPipeline(**kw)
+
+
+class _NullJournal:
+    def __init__(self) -> None:
+        self.written: list[Any] = []
+
+    def write(self, rec: Any) -> None:
+        self.written.append(rec)
+
+
+def test_reflex_recovery_does_not_clear_a_preflight_degrade() -> None:
+    p = _pipeline()
+    p.degrade("preflight", "clock_skew")
+    p.degrade("reflex", "3 fallbacks")
+    p.clear_degraded("reflex", "Reflex healthy again")
+    assert p.mode.mode is Mode.DEGRADED and p.degraded_reasons == {"preflight"}
+
+
+def test_reflex_recovery_resumes_running_when_it_was_the_only_reason() -> None:
+    p = _pipeline()
+    p.degrade("reflex", "3 fallbacks")
+    assert p.mode.mode is Mode.DEGRADED
+    p.clear_degraded("reflex", "Reflex healthy again")
+    assert p.mode.mode is Mode.PAPER_RUNNING and not p.degraded_reasons
+
+
+def test_leaving_daily_pause_returns_to_degraded_when_a_reason_remains() -> None:
+    p = _pipeline()
+    p.degrade("preflight", "clock_skew")
+    p.mode.transition(Mode.PAUSED_DAILY, "daily loss")
+    p.resume("daily loss pause released")
+    assert p.mode.mode is Mode.DEGRADED
+
+
+def _env(**patch: dict):
+    d = json.loads(json.dumps(TYPICAL_SNAPSHOT))
+    for block, values in patch.items():
+        d[block].update(values)
+    return make_envelope(snapshot_from(d))
+
+
+def _wctx(**kw: Any):
+    w = impl("src.state.wakeup")
+    base = dict(mode=Mode.DEGRADED, in_position=False, cooldown_active=False, minutes_since_last_call=61.0,
+                last_rv_ratio=0.84, r5m_sigma_bp=20.0)
+    base.update(kw)
+    return w.WakeContext(**base)
+
+
+def test_degraded_by_reflex_probes_on_heartbeat_only() -> None:
+    f = impl("src.state.wakeup").WakeupFilter(WakeupConfig())
+    assert f.should_wake(_env(), _wctx(reflex_probe=True)).wake                       # heartbeat due → probe
+    assert not f.should_wake(_env(px={"r_5m_bp": -80}), _wctx(reflex_probe=True,      # shock alone: no probe
+                                                              minutes_since_last_call=5.0)).wake
+    assert not f.should_wake(_env(), _wctx(reflex_probe=False)).wake                  # other DEGRADED: silent
+
+
+# ----------------------------------------------------------------------------- 2. TP failure ordering
+@dataclass
+class RecordingAdapter(FakeAdapter):
+    events: list[str] = field(default_factory=list)
+
+    async def submit(self, order: Any) -> Any:
+        self.events.append(f"submit:{order.leg}")
+        return await super().submit(order)
+
+    async def cancel(self, client_order_id: str) -> None:
+        self.events.append(f"cancel:{client_order_id.rsplit('-', 1)[-1]}")
+
+
+async def test_tp_failure_keeps_the_stop_when_flatten_fails(tmp_path: Path) -> None:
+    adapter = RecordingAdapter(reject_legs={"tp", "exit"})
+    report = await (await _manager(adapter, tmp_path)).execute(_auth())
+    assert not any(e.startswith("cancel:") for e in adapter.events), adapter.events
+    assert report.entry_filled and report.stop_ok and not report.tp_ok and not report.flattened
+
+
+async def test_tp_failure_flattens_before_cancelling_the_stop(tmp_path: Path) -> None:
+    adapter = RecordingAdapter(reject_legs={"tp"})
+    report = await (await _manager(adapter, tmp_path)).execute(_auth())
+    assert report.flattened
+    assert adapter.events.index("submit:exit") < next(i for i, e in enumerate(adapter.events) if e.startswith("cancel:"))
+
+
+# ----------------------------------------------------------------------------- 3. unprotected entry → DEGRADED
+@dataclass
+class _StubOrders:
+    report: Any
+
+    async def execute(self, auth: Any) -> Any:
+        return self.report
+
+
+class _StubExchange:
+    def drain_fills(self) -> list:
+        return []
+
+
+@pytest.mark.parametrize(("stop_ok", "tp_ok"), [(False, False), (True, False)])
+async def test_unprotected_entry_degrades_and_blocks_new_entries(stop_ok: bool, tp_ok: bool) -> None:
+    om = impl("src.execution.order_manager")
+    auth = _auth()
+    rep = om.ExecutionReport(auth.decision_id, True, 1.0, 100.0, stop_ok, tp_ok, False, "flatten failed")
+    p = _pipeline(orders=_StubOrders(rep), exchange=_StubExchange(),
+                  portfolio=impl("src.execution.portfolio").Portfolio(10_000.0))
+    dec = type("D", (), {"as_of_ts": T0})()
+    await p._execute(auth, dec)
+    assert p.mode.mode is Mode.DEGRADED and "unprotected" in p.degraded_reasons
+    p.clear_degraded("reflex", "Reflex healthy again")
+    assert p.mode.mode is Mode.DEGRADED                                  # sticky: operator review
+
+
+# ----------------------------------------------------------------------------- 4. liquidation-value equity
+def _profile(**over: Any) -> CostScenario:
+    base = dict(name="uk_spot_market", venue_kind="spot", maker_bp=40, taker_bp=80, entry_liquidity="taker",
+                slippage_bp=1.0, source_url="https://www.kraken.com/pro/fees", retrieved="2026-12-05")
+    base.update(over)
+    return CostScenario(**base)
+
+
+def test_equity_is_marked_at_liquidation_value() -> None:
+    cm = impl("src.execution.costs").CostModel(_profile())
+    assert cm.exit_cost_frac == pytest.approx((80 + 1) / 1e4)
+    p = impl("src.execution.portfolio").Portfolio(10_000.0, exit_cost_frac=cm.exit_cost_frac)
+    p.apply_fill(FillRecord(fill_id="1", client_order_id="a", symbol="BTC", side="buy", qty=1.0, price=100.0,
+                            fee=0.8, liquidity="taker", ts=T0))
+    p.mark({"BTC": 100.0})
+    assert p.view().equity == pytest.approx(10_000.0 - 100.0 - 0.8 + 100.0 * (1 - 0.0081))
+
+
+# ----------------------------------------------------------------------------- 5. side-aware funding
+def test_funding_cost_is_side_aware_and_conservative_when_side_unknown() -> None:
+    cm = impl("src.execution.costs").CostModel(_profile(name="perps", venue_kind="perp", maker_bp=2, taker_bp=5))
+    base = (5 + 5 + 2) / 1e4
+    assert cm.round_trip_cost_frac(funding_8h_bp=-8.0, horizon_s=3600, side=Direction.SHORT) == pytest.approx(base + 1e-4)
+    assert cm.round_trip_cost_frac(funding_8h_bp=8.0, horizon_s=3600, side=Direction.SHORT) == pytest.approx(base)
+    assert cm.round_trip_cost_frac(funding_8h_bp=-8.0, horizon_s=3600, side=Direction.LONG) == pytest.approx(base)
+    assert cm.round_trip_cost_frac(funding_8h_bp=-8.0, horizon_s=3600) == pytest.approx(base + 1e-4)

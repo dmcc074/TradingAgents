@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import ValidationError
 
-from specs.schemas import CostScenario
+from specs.schemas import CostScenario, Direction
 from src.common.errors import ConfigError
 
 EIGHT_HOURS_S = 8 * 3600
@@ -30,12 +30,26 @@ class CostModel:
     def slippage_frac(self) -> float:
         return self.profile.slippage_bp / 1e4
 
-    def round_trip_cost_frac(self, *, funding_8h_bp: float, horizon_s: int) -> float:
-        """Entry fee (per profile) + taker exit + 2× slippage + funding over the horizon (perps, cost side only)."""
+    @property
+    def exit_cost_frac(self) -> float:
+        """Exit fee + slippage as a fraction of notional: what closing a position now would cost."""
+        return (self.fee_bp(self.profile.exit_liquidity) + self.profile.slippage_bp) / 1e4
+
+    def round_trip_cost_frac(self, *, funding_8h_bp: float, horizon_s: int, side: Direction | None = None) -> float:
+        """Entry fee (per profile) + taker exit + 2× slippage + funding over the horizon (perps, cost side only).
+
+        Longs pay positive funding, shorts pay negative funding; with the side unknown, |funding| (conservative).
+        """
         p = self.profile
         bp = self.fee_bp(p.entry_liquidity) + self.fee_bp(p.exit_liquidity) + 2 * p.slippage_bp
         if p.venue_kind == "perp":
-            bp += max(funding_8h_bp, 0.0) * horizon_s / EIGHT_HOURS_S
+            if side is Direction.LONG:
+                paid = max(funding_8h_bp, 0.0)
+            elif side is Direction.SHORT:
+                paid = max(-funding_8h_bp, 0.0)
+            else:
+                paid = abs(funding_8h_bp)
+            bp += paid * horizon_s / EIGHT_HOURS_S
         return bp / 1e4
 
 

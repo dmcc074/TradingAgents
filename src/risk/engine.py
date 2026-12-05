@@ -89,7 +89,8 @@ class RiskEngine:
     def _sizing(self, decision: ReflexDecision, env: SnapshotEnvelope, portfolio: PortfolioView, entry_px: float,
                 stop_frac: float, tp_frac: float) -> SizingResult:
         cost = self.costs.round_trip_cost_frac(funding_8h_bp=env.model_snapshot.deriv.fund_8h_bp,
-                                               horizon_s=self.strategy.horizon_bars * DECISION_INTERVAL_S)
+                                               horizon_s=self.strategy.horizon_bars * DECISION_INTERVAL_S,
+                                               side=decision.direction)
         b = payoff_ratio(stop_frac, tp_frac, cost)
         p_dir = decision.raw.direction_probs[decision.direction] if decision.raw is not None else 0.0
         p_cal = self.calibrator.p_cal(p_dir, decision.regime) if self.calibrator.is_ready(

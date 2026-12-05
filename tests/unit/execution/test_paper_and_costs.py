@@ -28,10 +28,12 @@ def test_fee_and_round_trip_for_uk_spot_market() -> None:
 
 
 def test_perp_round_trip_adds_positive_funding_only() -> None:
+    # Phase 5: funding is side-aware; a LONG pays positive funding only (shorts: see tests/unit/test_phase5_audit.py)
     cm = impl("src.execution.costs").CostModel(
         _profile("perps", venue_kind="perp", maker_bp=2, taker_bp=5))
-    assert cm.round_trip_cost_frac(funding_8h_bp=8.0, horizon_s=3600) == pytest.approx((5 + 5 + 2 + 1) / 1e4)
-    assert cm.round_trip_cost_frac(funding_8h_bp=-8.0, horizon_s=3600) == pytest.approx((5 + 5 + 2) / 1e4)
+    L = Direction.LONG
+    assert cm.round_trip_cost_frac(funding_8h_bp=8.0, horizon_s=3600, side=L) == pytest.approx((5 + 5 + 2 + 1) / 1e4)
+    assert cm.round_trip_cost_frac(funding_8h_bp=-8.0, horizon_s=3600, side=L) == pytest.approx((5 + 5 + 2) / 1e4)
 
 
 def test_repo_cost_profiles_load_and_are_sourced() -> None:

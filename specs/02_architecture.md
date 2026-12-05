@@ -820,6 +820,13 @@ All writes are upserts, so restarts and replays are idempotent. Replay writes it
 
 - `entries_allowed` is true only in PAPER_RUNNING / LIVE_RUNNING, and also requires drawdown tier ≤ STEP_DOWN.
 - In REDUCE_ONLY, protective orders and reduce-only exits still run.
+- DEGRADED is reason-tracked (Phase 5 audit): `reflex` (≥ 3 consecutive fallbacks), `preflight` (any non-critical
+  preflight warning), `unprotected` (an entry left without stop + TP whose flatten also failed). The mode returns to
+  running only when no reason remains. `reflex` clears on the next non-fallback answer; while it is the ONLY reason
+  the wake-up filter fires a heartbeat-only **Reflex probe** (otherwise nothing would ever call Reflex again — a
+  deadlock). `preflight` and `unprotected` are sticky until restart / operator review. Leaving PAUSED_DAILY lands
+  in DEGRADED, not running, while any reason remains.
+- L8 equity is the **liquidation value**: positions are marked at mid minus exit fee and slippage.
 - **Δ01-8:** `PAUSED_REVIEW` (spec 01) is replaced by `REDUCE_ONLY` per L8.
 - LIVE is unreachable in this build: no live adapter exists, so `live_guard` fails → REFUSED.
 

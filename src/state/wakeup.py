@@ -17,6 +17,9 @@ class WakeContext:
     minutes_since_last_call: float | None      # None = never called → heartbeat fires
     last_rv_ratio: float | None                # rv_ratio at the previous call (crossing detection)
     r5m_sigma_bp: float                        # σ of 5 m returns over the trailing 288 closed bars
+    # DEGRADED solely because of Reflex fallbacks: probe Reflex on the heartbeat so the trader can recover
+    # (without a probe DEGRADED is a deadlock: nothing ever calls Reflex to prove it healthy again).
+    reflex_probe: bool = False
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,9 @@ class WakeupFilter:
         return -1 if rv_ratio < self.cfg.rv_ratio_low else (1 if rv_ratio > self.cfg.rv_ratio_high else 0)
 
     def should_wake(self, env: SnapshotEnvelope, ctx: WakeContext) -> WakeDecision:
+        if ctx.mode is Mode.DEGRADED and ctx.reflex_probe:
+            due = ctx.minutes_since_last_call is None or ctx.minutes_since_last_call >= self.cfg.heartbeat_min
+            return WakeDecision(due, ("reflex_probe",) if due else ())
         # suppressed: not in a running mode (HALTED, PAUSED_DAILY, REDUCE_ONLY, DEGRADED, ...) or flat in cooldown
         if ctx.mode not in _ELIGIBLE or (ctx.cooldown_active and not ctx.in_position):
             return WakeDecision(False, ())
