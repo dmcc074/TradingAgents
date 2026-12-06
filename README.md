@@ -165,6 +165,16 @@ uv run --system-certs python -m src.review.nightly_postmortem --journal data\rep
 ```
 Replays write their own journals under `data/replays/` and never touch the live journal or `config/`.
 
+**Gate 4a edge report.** One command runs every arm × cost profile over the recorded events and writes
+`reports/04a_edge_eval.md`: trades, mean PnL per trade with a bootstrap 95% CI, final equity, gate pass rate,
+abstention rate and ensemble disagreement:
+```
+uv run --system-certs python -m src.review.edge_cli /var/lib/tradingagents/data/events
+```
+It adds the `jev-cache` arm only when `data/jev_cache.sqlite3` exists (`--cache` to point elsewhere). It never says
+GO: the verdict is `INSUFFICIENT SAMPLE` until every arm has ≥ 100 trades (`--min-trades`), `NO JEV ARM` without
+a cache, and otherwise `SAMPLE SUFFICIENT: operator go/no-go`.
+
 **Open strategy decision.** At Kraken Tier 1 UK spot fees, the 1 h-horizon strategy rarely covers its round trip
 (`research/finalists/BTC.md` §4). Choose a longer horizon with wider stops, or a cheaper venue/fee tier, before
 any live-venue work. The Gate 4a edge evaluation needs ≥ 300 resolved samples from the recorder.
@@ -277,3 +287,14 @@ Host dmccserver
 
 Then run `ssh dmccserver` (or `ssh -N dmccserver` for a tunnel without a shell) and open http://127.0.0.1:18080.
 The dashboard has no authentication. Never expose it beyond loopback; the SSH tunnel is the access path.
+
+### 9.5 Alerts, journal backups and event retention
+
+Optional ops units (`deploy/ubuntu/README.md`, *Alerts, backups and event retention*):
+- `OnFailure=` alerts post to a webhook you choose (`ALERT_WEBHOOK_URL` in `/etc/tradingagents/ops.env`). They fire
+  on trader exits 1/2/3, so an unattended HALT no longer goes unnoticed.
+- `ta-backup.timer` takes a daily integrity-checked online backup of `journal.sqlite3`. The journal holds the soak's
+  trades, calibration labels and `trader_state`.
+- `ta-retention.timer` is off by default. Leave it off during the soak and the Gate 4a evaluation.
+
+Installing them needs only `daemon-reload`, which does not restart the trader or recorder, so it is safe mid-soak.

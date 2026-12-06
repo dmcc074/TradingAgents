@@ -1,0 +1,20 @@
+[Unit]
+Description=TradingAgents optional pruning of old sealed recorder event files
+OnFailure=ta-alert@%n.service
+# Does nothing unless TA_EVENT_RETENTION_DAYS is set in /etc/tradingagents/ops.env (minimum 30 days).
+# The edge evaluation needs history: enable the timer deliberately, not as part of the standard install.
+
+[Service]
+Type=oneshot
+User=ta
+WorkingDirectory=/opt/tradingagents
+Environment=TA_DATA_DIR=/var/lib/tradingagents/data
+EnvironmentFile=-/etc/tradingagents/ops.env
+ExecStart=/usr/bin/python3 /opt/tradingagents/deploy/ubuntu/ta_retention.py
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/tradingagents/data/events
+PrivateTmp=true

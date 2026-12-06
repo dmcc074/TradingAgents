@@ -24,6 +24,33 @@ Paper only. Live is unreachable in this build (no live venue adapter; `live_guar
 
 The recorder needs no secrets and imports none of the trading stack (this is enforced by a test).
 
+## Alerts, backups and event retention (ops units)
+
+These need only the system `python3` (stdlib) and read optional settings from `/etc/tradingagents/ops.env`
+(template: `deploy/ubuntu/ops.env.example`; mode 0600, owner `ta`, never committed).
+
+    sudo install -m 0600 -o ta -g ta deploy/ubuntu/ops.env.example /etc/tradingagents/ops.env   # then edit it
+    sudo cp deploy/ubuntu/ta-alert@.service deploy/ubuntu/ta-backup.* deploy/ubuntu/ta-retention.* /etc/systemd/system/
+    sudo cp deploy/ubuntu/ta-{trader,recorder,nightly}.service /etc/systemd/system/    # adds OnFailure= only
+    sudo systemctl daemon-reload                     # does NOT restart running services
+    sudo systemctl enable --now ta-backup.timer
+
+- **Failure alerts.** `ta-trader`, `ta-recorder`, `ta-nightly`, `ta-backup` and `ta-retention` have
+  `OnFailure=ta-alert@%n.service`. When a unit enters the *failed* state, the alert posts the unit name, its exit
+  status and the last 20 log lines to `ALERT_WEBHOOK_URL` (https only). With no URL set, it sends nothing. That
+  covers trader exits 1/2/3 (HALT, REFUSED, live refused), which systemd does not restart. Crashes that systemd
+  restarts by itself do not alert, and the recorder (`Restart=always`) alerts only if systemd gives up on it. Watch
+  for those with `--status` / the dashboard. Test: `sudo systemctl start ta-alert@ta-nightly.service.service`.
+- **Journal backups.** `ta-backup.timer` runs at 01:15 UTC. It makes an online SQLite backup of `journal.sqlite3`
+  (safe while the trader writes), checks it with `PRAGMA integrity_check`, and keeps `TA_BACKUP_KEEP` (default 14)
+  copies in `/var/lib/tradingagents/backups/`. That is the same disk; copy them off the box for real protection.
+  Restore only with the trader stopped.
+- **Event retention (opt-in).** `ta-retention.timer` deletes sealed event files older than
+  `TA_EVENT_RETENTION_DAYS` (minimum 30). With that setting empty it deletes nothing. Replays and the Gate 4a edge
+  report need this history, so enable it only once disk space forces it: preview with
+  `sudo -u ta python3 /opt/tradingagents/deploy/ubuntu/ta_retention.py --days 90 --dry-run`, then
+  `sudo systemctl enable --now ta-retention.timer`.
+
 ## Monitoring dashboard (optional, read-only)
 
 `deploy/dashboard.service` serves a read-only dashboard on `127.0.0.1:8080` (capped at `MemoryMax=64M`,

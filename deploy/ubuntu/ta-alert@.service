@@ -1,0 +1,19 @@
+[Unit]
+Description=TradingAgents failure alert for %i
+# Triggered by OnFailure=ta-alert@%n.service in ta-trader / ta-recorder / ta-nightly. Does nothing until
+# ALERT_WEBHOOK_URL is set in /etc/tradingagents/ops.env.
+
+[Service]
+Type=oneshot
+User=ta
+# journalctl -u <unit> needs read access to the system journal
+SupplementaryGroups=systemd-journal
+WorkingDirectory=/opt/tradingagents
+EnvironmentFile=-/etc/tradingagents/ops.env
+# System python on purpose (stdlib only): it must still alert when the project venv is what broke.
+ExecStart=/usr/bin/python3 /opt/tradingagents/deploy/ubuntu/ta_alert.py %i
+TimeoutStartSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

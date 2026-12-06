@@ -1,5 +1,6 @@
 [Unit]
 Description=TradingAgents paper trader (EXECUTION_MODE=paper)
+OnFailure=ta-alert@%n.service
 After=network-online.target ta-recorder.service
 Wants=network-online.target
 

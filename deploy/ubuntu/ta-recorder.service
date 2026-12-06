@@ -1,5 +1,6 @@
 [Unit]
 Description=TradingAgents public market-data recorder (no secrets)
+OnFailure=ta-alert@%n.service
 After=network-online.target
 Wants=network-online.target
 

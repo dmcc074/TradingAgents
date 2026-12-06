@@ -1,5 +1,6 @@
 [Unit]
 Description=TradingAgents nightly post-mortem (writes only candidates/ and reports/)
+OnFailure=ta-alert@%n.service
 
 [Service]
 Type=oneshot

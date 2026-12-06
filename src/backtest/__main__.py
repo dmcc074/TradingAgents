@@ -11,16 +11,13 @@ import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 
-from specs.schemas import MapperThresholds, ReflexConfig, RiskLimits, StrategyConfig
-from src.backtest.controls import RandomReflex
+from specs.schemas import RiskLimits, StrategyConfig
+from src.backtest.arms import ARMS, build_reflex
 from src.backtest.replay import run_replay
 from src.common.clock import ReplayClock
 from src.common.config import project_root
 from src.execution.costs import load_cost_profiles
 from src.marketdata.event_store import list_event_files
-from src.reflex.cache import ResponseCache
-from src.reflex.offline import cached_replay_reflex
-from src.reflex.rule_baseline import RuleBaselineReflex
 
 UTC = timezone.utc
 
@@ -28,7 +25,7 @@ UTC = timezone.utc
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m src.backtest", description=__doc__)
     ap.add_argument("events", type=Path)
-    ap.add_argument("--arm", choices=["random", "rule_baseline", "jev-cache"], default="rule_baseline")
+    ap.add_argument("--arm", choices=list(ARMS), default="rule_baseline")
     ap.add_argument("--profile", default="uk_spot_market")
     ap.add_argument("--cache", type=Path, default=None, help="Jev response cache (jev-cache arm)")
     ap.add_argument("--seed", type=int, default=7)
@@ -36,13 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     root = project_root()
     profile = load_cost_profiles(root / "config" / "cost_profiles.toml")[a.profile]
     clock = ReplayClock(datetime(2000, 1, 1, tzinfo=UTC))
-    if a.arm == "random":
-        reflex = RandomReflex(a.seed, clock)
-    elif a.arm == "rule_baseline":
-        reflex = RuleBaselineReflex(clock=clock)
-    else:
-        reflex = cached_replay_reflex(ResponseCache(a.cache or root / "data" / "jev_cache.sqlite3"), ReflexConfig(),
-                                      MapperThresholds(), clock)
+    reflex = build_reflex(a.arm, clock, seed=a.seed, cache_path=a.cache or root / "data" / "jev_cache.sqlite3")
     files = list_event_files(a.events) or sorted(a.events.rglob("*.jsonl.gz"))
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     out = root / "data" / "replays" / f"{a.arm}_{a.profile}_{stamp}.sqlite3"

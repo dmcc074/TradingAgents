@@ -1,0 +1,37 @@
+# Linux CI (spec 01 §9 item 10): the 24/7 target is Ubuntu, so the suite must pass there, not only on the dev PC.
+# No secrets: live Jev tests stay skipped (they need TA_RUN_LIVE=1 and TYPESAFE_API_KEY, which CI never has).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    env:
+      EXECUTION_MODE: paper
+      LIVE_TRADING_CONFIRMED: "false"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      - name: Install (locked)
+        run: uv sync --frozen
+      - name: Test
+        run: uv run pytest tests -q

@@ -1,0 +1,21 @@
+[Unit]
+Description=TradingAgents daily online backup of journal.sqlite3
+OnFailure=ta-alert@%n.service
+
+[Service]
+Type=oneshot
+User=ta
+WorkingDirectory=/opt/tradingagents
+Environment=TA_DATA_DIR=/var/lib/tradingagents/data
+Environment=TA_BACKUP_DIR=/var/lib/tradingagents/backups
+Environment=TA_BACKUP_KEEP=14
+# Optional overrides (TA_BACKUP_DIR, TA_BACKUP_KEEP). Keep backups on another disk if you have one.
+EnvironmentFile=-/etc/tradingagents/ops.env
+ExecStart=/usr/bin/python3 /opt/tradingagents/deploy/ubuntu/ta_backup.py
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/tradingagents
+PrivateTmp=true

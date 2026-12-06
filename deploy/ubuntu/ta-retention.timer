@@ -1,0 +1,9 @@
+[Unit]
+Description=Prune old sealed recorder event files daily at 02:00 UTC (opt-in)
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
