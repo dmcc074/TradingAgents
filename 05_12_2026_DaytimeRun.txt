@@ -72,7 +72,7 @@ Put on a hostile quantitative auditor persona and attack the codebase we just bu
 4. Async race conditions, duplicate order submission on retries, or unhandled exchange/Reflex API timeouts.
 5. Overfitting risks in the overnight Brier review loop.
 
-Fix every flaw you uncover, re-run `pytest`, and end with a thorough section titled "WHAT COULD I BE WRONG ABOUT?" prioritizing capital survival over backtest optics. Wait for my approval at Gate 5.
+Fix every flaw you uncover, re-run `pytest`, and end with a thorough section titled "WHAT COULD I BE WRONG ABOUT?" prioritizing capital survival over backtest optics. Wait for my approval at Gate 5.yes
 
 -----------------------------
 
