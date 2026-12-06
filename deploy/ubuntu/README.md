@@ -35,3 +35,6 @@ The recorder needs no secrets and imports none of the trading stack (this is enf
 It binds loopback only and has no authentication; view it from your PC through an SSH tunnel:
 `ssh -L 8080:127.0.0.1:8080 <server>`, then open http://127.0.0.1:8080. Optional overrides
 (`DASHBOARD_PORT`, `TA_COST_PROFILE`) go in `/etc/tradingagents/dashboard.env`.
+If 8080 is taken on the server (e.g. by qBittorrent), copy `deploy/dashboard.env.example` there to use
+`DASHBOARD_PORT=18080`, and tunnel with `LocalForward 18080 127.0.0.1:18080`. See the root `README.md` §9 for the
+full 24/7 soak and incident runbook.

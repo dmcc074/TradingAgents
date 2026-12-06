@@ -179,3 +179,101 @@ any live-venue work. The Gate 4a edge evaluation needs ≥ 300 resolved samples 
 | 3 | live trading requested; refused (no live venue in this build) | **no** |
 
 Tests: `uv run --system-certs pytest tests -q`. Live Jev tests are opt-in with `TA_RUN_LIVE=1` and spend API calls.
+
+## 9. 24/7 Paper Soak & Operations Runbook (Ubuntu)
+
+Day-to-day operation of the server units (`deploy/ubuntu/`). Nothing in this section changes thresholds, risk
+limits or strategy logic. When the system looks idle, check that it is alive; do not loosen a gate.
+
+### 9.1 Watchlist-only (`crisis` regime): checking it is alive
+
+While Jev classifies the market as `crisis`, every entry is blocked and journaled as a `crisis` escalation for
+Brain review. In a crisis drawdown, **zero fills is expected behavior**, not a fault. Do **not** lower
+`confidence`, `setup_quality` or regime gates to get trades. Instead, check that both processes are alive:
+
+```
+# Both units active, not restart-looping
+sudo systemctl status ta-recorder ta-trader --no-pager
+
+# Recorder: event files under the data dir are still being written (hourly files, sealed to .jsonl.gz)
+sudo find /var/lib/tradingagents/data/events -type f -mmin -5 | head
+sudo cat /var/lib/tradingagents/data/recorder/status.json        # refreshed every ~30 s
+
+# Trader: recent log output, and no exit/HALT lines
+sudo journalctl -u ta-trader --since "1 hour ago" --no-pager
+sudo journalctl -u ta-recorder -n 20 --no-pager
+```
+
+The trader's heartbeat (latest mode transition, wake check, decision or metrics bucket in the journal) is shown in
+the dashboard's *Trader heartbeat* tile (§9.4). `--status` (§3) shows the mode, decisions in the last 24 h and
+recorder health. A stale heartbeat, or `recorder unhealthy or stale`, is a fault. "Decisions with regime `crisis`
+and no fills" is not.
+
+### 9.2 7–14 day calibration soak
+
+Leave `ta-recorder`, `ta-trader` and `ta-nightly.timer` (00:30 UTC) running **uninterrupted for 7–14 days**:
+
+```
+sudo systemctl enable --now ta-recorder ta-trader ta-nightly.timer
+systemctl list-timers ta-nightly.timer --no-pager      # next run is 00:30 UTC
+```
+
+Why this long:
+- **Continuous 5-minute history.** Every trader restart costs about 4 h of warm-up (49 closed 5-minute bars).
+  Recorder gaps are journaled and weaken the replay and edge evaluation (§7).
+- **Resolved Brier labels.** Promotion needs ≥ 300 *independent* resolved outcomes, at most one per symbol per
+  1 h label horizon (§6). With two symbols that is at most 48 a day, so it takes at least ~7 days of unbroken
+  running, and longer when the wake-up filter skips hours.
+
+During the soak, read `reports/nightly_YYYY-MM-DD.md` each morning. Do not promote anything from `candidates/`
+until `calibration.eligible_for_promotion` is `true` (§6). Avoid deploys and restarts in this window. If you must
+restart, note the time so the gap can be explained in review.
+
+### 9.3 Incident & HALT triage (exit codes 1 and 2)
+
+systemd does **not** restart the trader after exit 1 (HALTED) or exit 2 (REFUSED) (§8). Always read the cause
+before touching anything:
+
+```
+sudo journalctl -u ta-trader -n 50 --no-pager
+```
+
+1. Review the logs and the journal (`--status`, then the `escalations`, `ladder_events` and `mode_transitions`
+   tables; §4).
+2. Only then remove the kill switch: `sudo rm /var/lib/tradingagents/KILL_SWITCH`.
+3. If a **15 % drawdown HALT** is recorded, removing the file is not enough. The trader refuses to start (exit 2)
+   until the saved state is reset. Run the reset as `ta` with `/etc/tradingagents/trader.env` sourced, so it
+   finds the right journal:
+   ```
+   sudo -u ta bash -c 'set -a; . /etc/tradingagents/trader.env; cd /opt/tradingagents && .venv/bin/python -m src.main --reset-state --confirm'
+   ```
+   This archives `trader_state`, and the next start is a fresh paper account.
+4. `sudo systemctl start ta-trader`, then confirm `preflight ... ok` lines in `journalctl -u ta-trader -f`.
+
+A HALT during a calibration soak (§9.2) breaks its continuity. Record it in the review notes.
+
+### 9.4 Dashboard port override & Windows SSH tunnel
+
+The dashboard defaults to `127.0.0.1:8080` (the code default and `deploy/dashboard.service`; a test asserts it).
+If another service on the server already uses 8080 (e.g. qBittorrent's web UI), override the port in the
+environment file instead of editing the unit:
+
+```
+sudo cp deploy/dashboard.env.example /etc/tradingagents/dashboard.env    # sets DASHBOARD_PORT=18080
+sudo systemctl restart ta-dashboard
+sudo ss -ltnp | grep 18080                                              # should show 127.0.0.1:18080
+```
+
+`DASHBOARD_HOST` must stay loopback: the app refuses anything else (exit 2). Ports must be in 1024–65535.
+
+On the Windows PC, add a host block to `%USERPROFILE%\.ssh\config` (fill in your own host name and user):
+
+```
+Host dmccserver
+    HostName <server-hostname-or-ip>
+    User <your-ssh-user>
+    LocalForward 18080 127.0.0.1:18080
+```
+
+Then run `ssh dmccserver` (or `ssh -N dmccserver` for a tunnel without a shell) and open http://127.0.0.1:18080.
+The dashboard has no authentication. Never expose it beyond loopback; the SSH tunnel is the access path.
