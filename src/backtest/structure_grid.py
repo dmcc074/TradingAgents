@@ -480,7 +480,8 @@ def render_markdown(g: GridResult, meta: Mapping[str, object]) -> str:
             out.append(f"| {r.cost} | {r.cell.side} | {r.cell.stop_bp} | {r.cell.tp_ratio:.1f} | {r.cell.horizon} | "
                        f"{r.win_rate * 100:.1f} | {r.p_be * 100:.1f} | {_pts(r.lift_needed)} | {_f(r.ev_r, 3)} "
                        f"[{_f(r.ev_ci[0], 3)}, {_f(r.ev_ci[1], 3)}] | {r.n_ind} |")
-    out += ["", "## Lift needed, long side, both symbols pooled (pts; C/M/I = verdict; * = drift-dominated)", ""]
+    out += ["", "## Lift needed, long side, both symbols pooled (pts; C/M/I = verdict; * = drift-dominated)", "",
+            "`TP<0`: the take-profit is smaller than the round-trip cost, so even a winning trade loses money.", ""]
     for cname in sorted(cmap):
         c = cmap[cname]
         tag = " — SENSITIVITY" if c.sensitivity else (" — reference only" if c.reference_only else "")
@@ -495,8 +496,12 @@ def render_markdown(g: GridResult, meta: Mapping[str, object]) -> str:
             cells = []
             for h in horizons:
                 r = rows.get((stop_bp, ratio, h))
-                cells.append("" if r is None else
-                             f"{_pts(r.lift_needed)} {r.verdict[0]}{'*' if r.drift_dominated else ''}")
+                if r is None:
+                    cells.append("")
+                elif r.tp_r <= 0:                       # a TP hit still loses money: lift is meaningless
+                    cells.append("TP<0 I")
+                else:
+                    cells.append(f"{_pts(r.lift_needed)} {r.verdict[0]}{'*' if r.drift_dominated else ''}")
             out.append(f"| {stop_bp} | {ratio:.1f} | " + " | ".join(cells) + " |")
         out.append("")
     out += ["Full per-symbol and short-side detail, CIs and half-year splits are in the matching `.csv`.", ""]

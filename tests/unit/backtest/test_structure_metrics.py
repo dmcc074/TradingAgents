@@ -157,3 +157,13 @@ def test_report_has_caveats_and_never_says_go(grid) -> None:
     for needle in ("proxy", "100 % fill", "drift", "not executable under L1", "cells tested"):
         assert needle in md, needle
     assert "GO" not in md.replace("GOOD", "").split()
+
+
+def test_tp_below_cost_renders_as_tp_lt_0_not_a_lift(grid) -> None:
+    sg, g = grid
+    md = sg.render_markdown(g, {"symbols": "x", "months": "x", "bars": 1, "gaps": 0, "digest": "x", "stride": 6})
+    section = md.split("### toy_market")[1].split("###")[0]
+    rows = {r.cell.stop_bp: r for r in g.results if r.symbol == "ALL" and r.cost == "toy_market"
+            and r.cell.side == "long" and r.cell.horizon == 12}
+    assert rows[50].tp_r <= 0 and "TP<0 I" in section          # 100 bp TP vs 162 bp round trip
+    assert "+103.0" not in md

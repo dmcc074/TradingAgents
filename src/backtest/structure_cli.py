@@ -33,7 +33,7 @@ from src.execution.costs import load_cost_profiles
 from src.marketdata import binance_history as bh
 from src.review.candidates import write_report
 
-CODE_VERSION = "w0-structure-grid/1"
+CODE_VERSION = "w0-structure-grid/2"
 INTERVAL, INTERVAL_S = "5m", 300
 _MONTH = re.compile(r"^(\d{4})-(\d{2})$")
 
