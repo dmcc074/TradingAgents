@@ -175,6 +175,17 @@ It adds the `jev-cache` arm only when `data/jev_cache.sqlite3` exists (`--cache`
 GO: the verdict is `INSUFFICIENT SAMPLE` until every arm has ≥ 100 trades (`--min-trades`), `NO JEV ARM` without
 a cache, and otherwise `SAMPLE SUFFICIENT: operator go/no-go`.
 
+**W0 structure grid (offline, `specs/05_w0_structure_grid.md`).** Before any signal work, this measures how much
+win-rate lift a signal would need for each bracket shape (stop, TP/stop, horizon) under each cost profile, using
+signal-free entries on checksum-verified Binance spot 5 m history (public data, no secrets):
+```
+uv run --system-certs python -m src.backtest.structure_cli --symbols BTC ETH --from 2023-12 --to 2026-11
+```
+Data goes to `TA_DATA_DIR/history/` (it refuses a path inside the repo). It writes
+`reports/w0_structure_grid_<from>_<to>_<digest>.{md,csv}` create-only and never touches `config/`. Verdicts are
+CANDIDATE / MARGINAL / INFEASIBLE, never GO. `--offline` reuses the cache only; `--stops/--ratios/--horizons` and
+`--stride 1` re-check chosen cells.
+
 **Open strategy decision.** At Kraken Tier 1 UK spot fees, the 1 h-horizon strategy rarely covers its round trip
 (`research/finalists/BTC.md` §4). Choose a longer horizon with wider stops, or a cheaper venue/fee tier, before
 any live-venue work. The Gate 4a edge evaluation needs ≥ 300 resolved samples from the recorder.

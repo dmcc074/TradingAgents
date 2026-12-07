@@ -69,3 +69,13 @@ def test_specs_schemas_has_no_runtime_dependencies_beyond_pydantic() -> None:
                "collections", "collections.abc", "dataclasses", "functools"}
     mods = _imports(ROOT / "specs" / "schemas.py")
     assert {m.split(".")[0] for m in mods} <= {a.split(".")[0] for a in allowed}, mods
+
+
+W0_OFFLINE = ("src.backtest.structure_grid", "src.backtest.structure_cli", "src.backtest.kline_bars")
+
+
+@pytest.mark.parametrize("pkg", ["trader", "risk", "execution", "reflex", "state", "recorder", "marketdata"])
+def test_runtime_packages_never_import_w0_offline_research(pkg: str) -> None:
+    impl("src.backtest.structure_grid")
+    for path in (ROOT / "src" / pkg).rglob("*.py"):
+        assert not _hits(_imports(path), W0_OFFLINE), path.relative_to(ROOT).as_posix()

@@ -237,3 +237,17 @@ Phase 5 (adversarial review, `quant-risk-audit`) and Phase 6 (ship: `ta-trader.s
   - `WakeContext`, `JevSample`, `GateContext`, `SizingResult`, `EffectiveLimits`, `Escalate(kind, severity)`, `EnterMode(mode)`, `RecorderService(backoff_s)`, `Settings` fields.
   - Three contract additions were made to 02 during this phase: the `Settings` dataclass, the `direction_pmax_std` definition (population std of P(argmax of mean)), and recorder reconnect semantics.
   - `estimate_state_tokens` was added to `specs/schemas.py` as exact integer math (`ceil(5n/7)`), fixing a float edge where `floor(360 × 1.4)` = 503.
+
+---
+
+## 8. W0 structure grid tests (added 2026-12-07; plan: `specs/06_w0_implementation_plan.md`)
+
+| File | Covers |
+|---|---|
+| `tests/unit/marketdata/test_binance_klines.py` | monthly URL; ms (≤2024) and µs (2025+) timestamps; bad-row rejection; gaps; checksum-verified cache |
+| `tests/unit/backtest/test_kline_bars.py` | Kline → Bar mapping |
+| `tests/unit/backtest/test_structure_costs.py` | cost cases derived only from `config/cost_profiles.toml` |
+| `tests/unit/backtest/test_structure_passage.py` | numpy first passage == `label_bracket` on every entry; entry at T+1 open; gap windows dropped |
+| `tests/unit/backtest/test_structure_metrics.py` | net R per path, hand-worked cell, independence, CIs, verdicts, drift flag, deterministic report |
+| `tests/unit/backtest/test_structure_cli.py` | offline run, create-only re-run, missing/corrupt months, data dir outside the repo, `config/` untouched |
+| `tests/unit/test_import_boundaries.py` | runtime packages never import the W0 offline modules |
