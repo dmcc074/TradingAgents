@@ -117,3 +117,13 @@ Reflex, calibration cadence) are listed for the operator at Gate 4 and are not d
 - [x] Approve the pass criteria (§6), including Bonferroni and the 16 bp decision cost case.
 - [x] Approve fetching 2017-08 to 2017-12 (public data, ~5 MB).
 - [x] Separately: still open from W0d, merge `w0d/long-history` into `main`?
+
+## Result (Gate 4 approved 2026-12-07)
+
+Report `reports/r1_regime_timing_2017-08_2026-10_9bc1a8bc.md` (input digest `9bc1a8bc0eb645e6`, local, gitignored).
+**All four rules FAIL §6** at `hl_spot_taker`. The 50/50 portfolio's ΔSharpe and ΔMaxDD 98.75 % intervals include 0
+for every rule. Best rule sma100: Sharpe 1.05 against 0.79 for hold, max DD 55 % against 76 %, ΔSharpe +0.26
+[−0.33, +0.89], ΔMaxDD +22 pts [−4, +49]. Stop conclusion applies: no simple timing edge was demonstrated, so no
+signal infrastructure is built for it. Any re-test needs a new pre-registered spec. One deviation: the Binance
+2018-02-08/09 outage days were filled from the official 1 d bars (spec 11 §1 had said to raise), and the report
+lists them.
