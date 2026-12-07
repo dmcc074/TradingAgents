@@ -79,3 +79,26 @@ def test_runtime_packages_never_import_w0_offline_research(pkg: str) -> None:
     impl("src.backtest.structure_grid")
     for path in (ROOT / "src" / pkg).rglob("*.py"):
         assert not _hits(_imports(path), W0_OFFLINE), path.relative_to(ROOT).as_posix()
+
+
+# W8 T5 (specs/12): every boundary test above reads only absolute imports (level == 0). A relative import
+# (`from ..execution import x`) would slip past all of them, so src/ uses absolute imports only.
+def test_src_uses_absolute_imports_only() -> None:
+    for path in (ROOT / "src").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            assert not (isinstance(node, ast.ImportFrom) and node.level > 0), (
+                f"{path.relative_to(ROOT).as_posix()}:{node.lineno} relative import")
+
+
+OPS_FORBIDDEN = ("src.trader", "src.reflex", "src.risk", "src.execution", "src.state", "src.backtest",
+                 "src.recorder", "src.marketdata", "typesafe_sdk", "numpy")
+
+
+@pytest.mark.parametrize("module", ["src.ops.tradebot", "src.ops.digest", "src.ops.ntfy"])
+def test_ops_runtime_import_closure_excludes_trading_stack(module: str) -> None:
+    """T1: the notifier can read the journal but can never reach order, risk or model code, even transitively."""
+    impl(module)
+    code = f"import sys, json; sys.path.insert(0, sys.argv[1]); import {module}; print(json.dumps(sorted(sys.modules)))"
+    proc = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT)], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert not _hits(set(json.loads(proc.stdout)), OPS_FORBIDDEN)

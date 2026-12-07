@@ -3,7 +3,8 @@
 Do this once. When you finish:
 - your Pixel has a **KILL** button on the home screen that stops trading;
 - a `/status` button tells you whether the kill switch is armed;
-- one digest arrives each morning.
+- one digest arrives each morning;
+- (W8, optional, C4) every paper trade and trader mode change arrives on its own topic, `ta-trades`.
 
 The phone can never *clear* the switch: clearing is always done on the server, by you.
 
@@ -21,6 +22,7 @@ Pixel (main phone, always on)            Ubuntu server
   Tailscale app  ── tailnet-only HTTPS ──▶  tailscale serve :443 ──▶ ntfy 127.0.0.1:8090
   HTTP Shortcuts: KILL / STATUS  ─POST▶ ta-cmd ──▶ ta-killbot ──▶ touch KILL_SWITCH ──▶ trader HALTs
   ntfy app  ◀── ta-ops ◀── confirmations, /status replies, daily digest (ta-digest)
+  ntfy app  ◀── ta-trades ◀── every paper fill + mode change (ta-tradebot, reads the journal read-only)
 ```
 
 ---
@@ -226,7 +228,8 @@ routing your normal traffic anywhere.
    **Sensitive notifications** (or set ntfy to hide content on the lock screen).
 7. **Optional: let a kill confirmation through Do Not Disturb.** Settings → Apps → ntfy → Notifications → the
    highest-priority channel → allow it to override Do Not Disturb.
-   - Only urgent messages use it, and only the kill confirmation and the "KILL FAILED" alert are urgent.
+   - Only urgent messages use it: the kill confirmation, the "KILL FAILED" alert, and (W8) a trader HALTED or
+     REFUSED alert on `ta-trades`.
    - The digest is normal priority, or high if something needs attention.
 8. **Test from the server** (the app's own *Send test notification* returns 403, which is correct: `phone` may
    only read `ta-ops`):
@@ -267,6 +270,20 @@ subscription. The buttons are the supported path.
 
 ---
 
+### C4. Trade alerts (`ta-trades`, W8)
+
+Do this after README "Trade alerts (W8)" has created the `ta-trades` user and the `phone ta-trades ro` right.
+
+1. In the ntfy app: **+** → topic `ta-trades` → **Use another server** → `https://<machine>.<tailnet>.ts.net` →
+   **Instant delivery** → Subscribe. It uses the same `phone` login as `ta-ops`.
+2. Expect one low-priority **"PAPER - trade alerts on"** within a few seconds of `ta-tradebot` starting.
+3. Every paper fill then arrives as **opened / added / reduced / closed (tp | stop | exit)**. A closed trade shows
+   its net P&L after fees and modelled slippage. A stop-out is high priority; a trader **HALTED** or **REFUSED** is
+   urgent; DEGRADED, REDUCE_ONLY and the daily-loss pause are high.
+4. **Separate it from kill confirmations:** long-press a `ta-trades` notification → its settings, and give the
+   topic its own sound, or mute it. Muting `ta-trades` never mutes `ta-ops`.
+5. You can't send anything to `ta-trades` from the phone (read-only, 403). Nothing on the server listens to it.
+
 ## Part D — the drill (do it once, with the trader stopped)
 
 1. Stop the trader. Nothing can trade during the drill:
@@ -306,6 +323,9 @@ Next morning, check that the digest arrived after the nightly review. If the rev
 | Urgent **KILL FAILED** | The listener couldn't create the file. Trading is **not** stopped. SSH in and run `touch /var/lib/tradingagents/KILL_SWITCH`. |
 | No reply to a button | Is Tailscale connected on the phone? Then on the server: `systemctl status ta-killbot ntfy`, `tailscale serve status`. Use SSH + `touch` meanwhile. |
 | Webhook alert "ta-killbot failed" | The listener has **stopped** and the phone kill is offline until you restart it. Exit 2 = token rejected (check `ops.env`); 3 = ntfy unreachable or rate limited for 10 min; 4 = kill file could not be created. Fix the cause, then `sudo systemctl restart ta-killbot`. |
+| A `ta-trades` alert | A paper fill or mode change. Every message starts with `PAPER` (or `LIVE`), taken from the trader's own record. "now: equity" is the account when the alert was sent. The dashboard has the detail. |
+| "N events while alerts were behind" | ntfy or the notifier was down. The summary covers everything missed; nothing was lost. |
+| Webhook alert "ta-tradebot failed" | Trade alerts have **stopped**; trading is unaffected. Exit 2 = bad `ops.env` value, token rejected, or the cursor in `/var/lib/tradingagents/ops` cannot be written. Fix the cause, then `sudo systemctl restart ta-tradebot`. |
 | Phone lost or stolen | `sudo ntfy token remove phone <pixel token>` and `sudo ntfy user del phone`. Remove the device in the Tailscale admin console. A thief could at most *stop* trading. |
 | A `/kill` sent while the phone had no signal | It's sent once the phone reconnects. The listener ignores any command more than 10 minutes old, so a stale kill cannot re-trip a switch you've cleared. If you still need to stop trading, tap again. |
 

@@ -277,3 +277,68 @@ def test_readme_documents_w5_and_never_enables_funnel() -> None:
         assert perm in readme, perm
     install = [line for line in readme.splitlines() if "systemctl enable --now" in line and "ta-killbot" in line]
     assert install and all("ta-digest.timer" in line for line in install)
+
+
+# ---------------------------------------------------------------- W8: trade alerts (specs/12 T5)
+def test_tradebot_unit_sandbox() -> None:
+    u = _unit("ta-tradebot.service")
+    assert u["Type"] == ["simple"] and u["User"] == ["ta"]
+    assert u["ExecStart"] == ["/opt/tradingagents/.venv/bin/python -m src.ops.tradebot"]
+    assert u["Restart"] == ["on-failure"] and u["RestartSec"] == ["30"]
+    # exit 2 = bad config / token rejected / cursor unsavable: stop so OnFailure= fires (systemd skips it while
+    # auto-restarting)
+    assert u["RestartPreventExitStatus"] == ["2"]
+    assert u["OnFailure"] == ["ta-alert@%n.service"]
+    assert u["EnvironmentFile"] == ["-/etc/tradingagents/ops.env"]           # never trader.env (Jev API key)
+    env = u["Environment"]
+    assert "TA_DATA_DIR=/var/lib/tradingagents/data" in env and f"KILL_SWITCH_PATH={KILL_PATH}" in env
+    assert "PYTHONUNBUFFERED=1" in env                                        # log lines reach journald at once
+    for key, value in (("ProtectSystem", "strict"), ("ProtectHome", "true"), ("PrivateTmp", "true"),
+                       ("NoNewPrivileges", "true"), ("ReadOnlyPaths", "/var/lib/tradingagents"),
+                       ("ReadWritePaths", "-/var/lib/tradingagents/ops"),
+                       ("RestrictAddressFamilies", "AF_INET AF_INET6 AF_UNIX"), ("IPAddressAllow", "localhost"),
+                       ("IPAddressDeny", "any")):
+        assert u.get(key) == [value], key
+    assert u.get("MemoryMax") and u.get("Nice") == ["10"]
+    # T1: never tied to the trader or ntfy: the notifier failing must not touch trading
+    assert "Requires" not in u and "BindsTo" not in u and "PartOf" not in u
+    assert "ta-trader.service" not in " ".join(u.get("Wants", []) + u.get("After", []))
+    assert "ntfy.service" in " ".join(u["After"])
+
+
+def test_no_unit_can_write_config_incl_tradebot() -> None:
+    for name in ("ta-killbot.service", "ta-digest.service", "ta-tradebot.service"):
+        rw = " ".join(_unit(name).get("ReadWritePaths", []))
+        assert "/opt/tradingagents" not in rw and "/etc" not in rw, name
+
+
+def test_ops_env_example_has_w8_keys_matching_the_code_defaults(tmp_path: Path) -> None:
+    from src.ops import tradebot
+
+    e = _env_example()
+    assert e["TA_TRADES_TOKEN"] == ""                                          # never a real token
+    cfg = tradebot.Config.from_env({**e, "TA_TRADES_TOKEN": "tk_x"}, tmp_path)
+    assert cfg is not None
+    assert (cfg.topic, cfg.poll_s, cfg.burst_max) == (tradebot.DEFAULT_TOPIC, 5.0, 10)
+    assert e["TA_TRADES_TOPIC"] == "ta-trades" == tradebot.DEFAULT_TOPIC
+    assert e["TA_OPS_STATE_DIR"] == tradebot.DEFAULT_STATE_DIR
+
+
+def test_tradebot_unit_kill_path_is_consistent() -> None:
+    v = next(x.split("=", 1)[1] for x in _unit("ta-tradebot.service")["Environment"]
+             if x.startswith("KILL_SWITCH_PATH="))
+    assert v == KILL_PATH
+
+
+def test_readme_and_runbook_document_w8() -> None:
+    readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
+    runbook = (DEPLOY / "PHONE_SETUP.md").read_text(encoding="utf-8")
+    assert "### Trade alerts (W8)" in readme
+    for line in ("sudo ntfy user add ta-trades", "ntfy access ta-trades ta-trades wo",
+                 "ntfy access phone ta-trades ro", "ntfy token add --label=trades ta-trades",
+                 "systemctl enable --now ta-tradebot"):
+        assert line in readme, line
+    assert "TA_TRADES_TOKEN" in readme
+    # the phone only READS ta-trades; nothing on the server subscribes to it (output only)
+    assert "ntfy access phone ta-trades rw" not in readme + runbook
+    assert "ta-trades" in runbook and "### C4. Trade alerts" in runbook
