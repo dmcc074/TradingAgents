@@ -227,12 +227,27 @@ def tp_r(cell: Cell, cost: CostCase) -> float:
     return (cell.tp_frac - (cost.entry_bp + cost.tp_exit_bp) / 1e4) / _unit(cell.stop_frac, cost)
 
 
-def net_r(reasons: np.ndarray, exit_px: np.ndarray, entry_px: np.ndarray, *, long: bool, stop_frac: float,
-          cost: CostCase) -> np.ndarray:
+def net_ret(reasons: np.ndarray, exit_px: np.ndarray, entry_px: np.ndarray, *, long: bool,
+            cost: CostCase) -> np.ndarray:
+    """Net return per trade as a fraction of notional: gross move minus the entry leg and the exit leg taken."""
     gross = exit_px / entry_px - 1 if long else 1 - exit_px / entry_px
     exit_bp = np.select([reasons == TP, reasons == STOP, reasons == TIME],
                         [cost.tp_exit_bp, cost.stop_exit_bp, cost.time_exit_bp], np.nan)
-    return (gross - (cost.entry_bp + exit_bp) / 1e4) / _unit(stop_frac, cost)
+    return gross - (cost.entry_bp + exit_bp) / 1e4
+
+
+def net_r(reasons: np.ndarray, exit_px: np.ndarray, entry_px: np.ndarray, *, long: bool, stop_frac: float,
+          cost: CostCase) -> np.ndarray:
+    return net_ret(reasons, exit_px, entry_px, long=long, cost=cost) / _unit(stop_frac, cost)
+
+
+def hold_returns(arr: "BarArrays", entries: np.ndarray, *, horizon: int, cost: CostCase) -> np.ndarray:
+    """W0d benchmark: long from open[e] to close[e+horizon-1], no stop/TP, paying the entry and time-exit legs.
+
+    Callers pass the same VALID entries the bracket rows use, so bracket and hold are paired entry by entry.
+    """
+    entries = np.asarray(entries, dtype=np.int64)
+    return arr.c[entries + horizon - 1] / arr.o[entries] - 1 - (cost.entry_bp + cost.time_exit_bp) / 1e4
 
 
 def independent_mask(entries: np.ndarray, horizon: int) -> np.ndarray:
@@ -300,10 +315,17 @@ class CellResult:
     dropped_incomplete: int
     drift_dominated: bool
     verdict: str = ""
+    # W0d (long rows only; NaN / None on short rows): bracket vs buy-and-hold over the same entries, in bp
+    ev_bp: float = float("nan")
+    hold_ev_bp: float = float("nan")
+    excess_bp: float = float("nan")
+    excess_ci: tuple[float, float] = (float("nan"), float("nan"))
+    beats_hold: bool | None = None
 
 
 def summarize(symbol: str, cell: Cell, cost: CostCase, r: np.ndarray, reasons: np.ndarray, halves: np.ndarray,
-              indep: np.ndarray, *, dropped_gap: int, dropped_incomplete: int, seed: int = 0) -> CellResult:
+              indep: np.ndarray, *, dropped_gap: int, dropped_incomplete: int, seed: int = 0,
+              ret: np.ndarray | None = None, hold: np.ndarray | None = None) -> CellResult:
     n = int(r.size)
     nan = float("nan")
     wins = r > 0
@@ -320,10 +342,18 @@ def summarize(symbol: str, cell: Cell, cost: CostCase, r: np.ndarray, reasons: n
         wr = float(wins[m].mean())
         half_rows.append((label, int((m & indep).sum()), wr, p_be + EDGE_BUFFER - wr))
     frac = (lambda code: float((reasons == code).mean())) if n else (lambda code: nan)
+    bench: dict = {}
+    if ret is not None and n:
+        bench["ev_bp"] = float(ret.mean()) * 1e4
+        if hold is not None:
+            diff = ret - hold                              # paired, entry by entry
+            lo, hi = bootstrap_mean_ci(diff[indep], seed=seed + 1)
+            bench.update(hold_ev_bp=float(hold.mean()) * 1e4, excess_bp=float(diff.mean()) * 1e4,
+                         excess_ci=(lo * 1e4, hi * 1e4), beats_hold=bool(lo > 0))
     return CellResult(symbol, cell, cost.name, n, int(indep.sum()), frac(TP), frac(STOP), frac(TIME), win_rate,
                       wilson(int((ind_r > 0).sum()), int(ind_r.size)), tp_r(cell, cost), b, p_be, lift,
                       float(r.mean()) if n else nan, bootstrap_mean_ci(ind_r, seed=seed), tuple(half_rows),
-                      int(dropped_gap), int(dropped_incomplete), False)
+                      int(dropped_gap), int(dropped_incomplete), False, **bench)
 
 
 def verdict(res: CellResult) -> str:
@@ -390,20 +420,25 @@ def run_grid(bars_by_symbol: Mapping[str, Sequence[Bar]], cells: Sequence[Cell],
                 e = ent[ok]
                 reason, exit_px, _ = classify(arr, e, sub, cell.horizon)
                 per[s] = (reason, exit_px, entry_prices(arr, e), half_labels(arr.open_s[e]),
-                          independent_mask(e, cell.horizon), int((fits & ~ok).sum()), int((~fits).sum()))
+                          independent_mask(e, cell.horizon), int((fits & ~ok).sum()), int((~fits).sum()), arr, e)
             for cost in costs:
                 pooled = []
                 for s in symbols:
-                    reason, exit_px, px, halves, indep, dg, di = per[s]
-                    r = net_r(reason, exit_px, px, long=long, stop_frac=cell.stop_frac, cost=cost)
+                    reason, exit_px, px, halves, indep, dg, di, arr, e = per[s]
+                    ret = net_ret(reason, exit_px, px, long=long, cost=cost)
+                    r = ret / _unit(cell.stop_frac, cost)
+                    hold = hold_returns(arr, e, horizon=cell.horizon, cost=cost) if long else None
                     results.append(summarize(s, cell, cost, r, reason, halves, indep, dropped_gap=dg,
-                                             dropped_incomplete=di, seed=_seed(seed, s, cell, cost.name)))
-                    pooled.append((r, reason, halves, indep, dg, di))
+                                             dropped_incomplete=di, seed=_seed(seed, s, cell, cost.name),
+                                             ret=ret, hold=hold))
+                    pooled.append((r, reason, halves, indep, dg, di, ret, hold))
                 results.append(summarize(
                     "ALL", cell, cost, np.concatenate([p[0] for p in pooled]),
                     np.concatenate([p[1] for p in pooled]), np.concatenate([p[2] for p in pooled]),
                     np.concatenate([p[3] for p in pooled]), dropped_gap=sum(p[4] for p in pooled),
-                    dropped_incomplete=sum(p[5] for p in pooled), seed=_seed(seed, "ALL", cell, cost.name)))
+                    dropped_incomplete=sum(p[5] for p in pooled), seed=_seed(seed, "ALL", cell, cost.name),
+                    ret=np.concatenate([p[6] for p in pooled]),
+                    hold=np.concatenate([p[7] for p in pooled]) if long else None))
     results = flag_drift(results)
     results = [replace(r, verdict=verdict(r)) for r in results]
     order = {s: i for i, s in enumerate(symbols + ["ALL"])}
@@ -420,7 +455,7 @@ def _f(x: float, nd: int = 4) -> str:
 CSV_HEADER = ("symbol,side,stop_bp,tp_ratio,horizon_bars,cost,sensitivity,reference_only,hypothetical,n,n_ind,"
               "dropped_gap,"
               "dropped_incomplete,pct_tp,pct_stop,pct_time,win_rate,win_lo,win_hi,tp_r,b,p_be,lift_needed,ev_r,"
-              "ev_lo,ev_hi,drift_dominated,verdict,halves")
+              "ev_lo,ev_hi,drift_dominated,verdict,ev_bp,hold_ev_bp,excess_bp,excess_lo,excess_hi,beats_hold,halves")
 
 
 def render_csv(g: GridResult) -> str:
@@ -434,7 +469,10 @@ def render_csv(g: GridResult) -> str:
             str(c.sensitivity).lower(), str(c.reference_only).lower(), str(c.hypothetical).lower(), str(r.n), str(r.n_ind), str(r.dropped_gap),
             str(r.dropped_incomplete), _f(r.pct_tp), _f(r.pct_stop), _f(r.pct_time), _f(r.win_rate),
             _f(r.win_ci[0]), _f(r.win_ci[1]), _f(r.tp_r), _f(r.b), _f(r.p_be), _f(r.lift_needed), _f(r.ev_r),
-            _f(r.ev_ci[0]), _f(r.ev_ci[1]), str(r.drift_dominated).lower(), r.verdict, halves]))
+            _f(r.ev_ci[0]), _f(r.ev_ci[1]), str(r.drift_dominated).lower(), r.verdict,
+            *([_f(r.ev_bp, 2), _f(r.hold_ev_bp, 2), _f(r.excess_bp, 2), _f(r.excess_ci[0], 2), _f(r.excess_ci[1], 2),
+               str(r.beats_hold).lower()] if r.beats_hold is not None else ["", "", "", "", "", ""]),
+            halves]))
     return "\n".join(lines) + "\n"
 
 
@@ -475,6 +513,8 @@ def render_markdown(g: GridResult, meta: Mapping[str, object]) -> str:
         f"{CANDIDATE_LIFT * 100:.0f} pts in every half-year with ≥ {MIN_HALF_N} independent outcomes, not just on "
         "average.",
         "- A signal-free win rate is a floor, not a forecast. The lift is what a signal must ADD, out of sample.",
+        "- Buy-and-hold over a bull-heavy sample is a high bar for a long/flat strategy. A legitimate answer is that "
+        "brackets mostly cut exposure and do not add return.",
         *(["- `hypo_rt<N>` rows are a HYPOTHETICAL cost sweep: N bp round trip split evenly across entry and exit. "
            "They are what-if inputs, not fees of any venue."] if any(c.hypothetical for c in g.costs) else []),
         "",
@@ -500,6 +540,7 @@ def render_markdown(g: GridResult, meta: Mapping[str, object]) -> str:
                        f"{r.win_rate * 100:.1f} | {r.p_be * 100:.1f} | {_pts(r.lift_needed)} | {_f(r.ev_r, 3)} "
                        f"[{_f(r.ev_ci[0], 3)}, {_f(r.ev_ci[1], 3)}] | {r.n_ind} |")
     out += _sweep_section(g, pooled)
+    out += _hold_section(g, pooled)
     out += ["", "## Lift needed, long side, both symbols pooled (pts; C/M/I = verdict; * = drift-dominated)", "",
             "`TP<0`: the take-profit is smaller than the round-trip cost, so even a winning trade loses money.", ""]
     for cname in sorted(cmap, key=lambda n: (cmap[n].hypothetical, cmap[n].entry_bp + cmap[n].tp_exit_bp, n)):
@@ -554,3 +595,29 @@ def _sweep_section(g: GridResult, pooled: Sequence[CellResult]) -> list[str]:
     out += ["", "Highest swept round trip with a long CANDIDATE: "
             + (f"{top:g} bp" if top is not None else "none in the swept range")]
     return out
+
+
+def _hold_section(g: GridResult, pooled: Sequence[CellResult]) -> list[str]:
+    """W0d: per cost case, the long cell with the highest paired excess over buy-and-hold, and how many cells beat it."""
+    longs = [r for r in pooled if r.cell.side == "long" and r.beats_hold is not None]
+    if not longs:
+        return []
+    cmap = {c.name: c for c in g.costs}
+    out = ["", "## Bracket vs buy-and-hold (long, pooled)", "",
+           "Paired by entry: the same entry price, window and costs; hold has no stop or take-profit. bp per trade.", "",
+           "| cost | best cell (stop / TP:stop / horizon) | bracket EV bp | hold EV bp | excess bp [95 % CI] | "
+           "beats hold |", "|---|---|---|---|---|---|"]
+    counts = []
+    for name in sorted(cmap, key=lambda n: (cmap[n].hypothetical, cmap[n].entry_bp + cmap[n].tp_exit_bp, n)):
+        rows = [r for r in longs if r.cost == name]
+        if not rows:
+            continue
+        # highest excess; ties → the smaller cell (deterministic)
+        best = min(rows, key=lambda r: (-(r.excess_bp if r.excess_bp == r.excess_bp else float("-inf")), r.cell))
+        out.append(f"| {name} | {best.cell.stop_bp} / {best.cell.tp_ratio:.1f} / {best.cell.horizon} | "
+                   f"{_f(best.ev_bp, 1)} | {_f(best.hold_ev_bp, 1)} | {_f(best.excess_bp, 1)} "
+                   f"[{_f(best.excess_ci[0], 1)}, {_f(best.excess_ci[1], 1)}] | {'yes' if best.beats_hold else 'no'} |")
+        above = sum(r.excess_ci[0] > 0 for r in rows)
+        below = sum(r.excess_ci[1] < 0 for r in rows)
+        counts.append(f"- {name}: excess CI above 0: {above} of {len(rows)} cells; below 0: {below}.")
+    return out + [""] + counts
