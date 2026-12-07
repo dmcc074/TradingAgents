@@ -33,7 +33,7 @@ from src.execution.costs import load_cost_profiles
 from src.marketdata import binance_history as bh
 from src.review.candidates import write_report
 
-CODE_VERSION = "w0-structure-grid/2"
+CODE_VERSION = "w0-structure-grid/3"
 INTERVAL, INTERVAL_S = "5m", 300
 _MONTH = re.compile(r"^(\d{4})-(\d{2})$")
 
@@ -90,6 +90,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stops", default=None, help="comma-separated stop bp (default: the full grid)")
     ap.add_argument("--ratios", default=None, help="comma-separated TP/stop ratios")
     ap.add_argument("--horizons", default=None, help="comma-separated horizons in 5 m bars")
+    ap.add_argument("--hypothetical-rt-bp", default=None,
+                    help="W0b what-if round trips in bp, e.g. 10,20,40 (labelled HYPOTHETICAL; not venue data)")
     try:
         a = ap.parse_args(argv)
     except SystemExit as exc:
@@ -100,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
         cells = sg.make_cells(stops_bp=_floats(a.stops, int) or sg.DEFAULT_STOPS_BP,
                               ratios=_floats(a.ratios, float) or sg.DEFAULT_RATIOS,
                               horizons=_floats(a.horizons, int) or sg.DEFAULT_HORIZONS)
+        hypo = sg.hypothetical_cases(_floats(a.hypothetical_rt_bp, float) or ())
     except ValueError as exc:
         _err(f"error: {exc}")
         return 2
@@ -147,11 +150,12 @@ def main(argv: list[str] | None = None) -> int:
         _err(f"error: {exc}")
         return 2
 
-    costs = sg.cost_cases(load_cost_profiles(root / "config" / "cost_profiles.toml"))
+    costs = sg.cost_cases(load_cost_profiles(root / "config" / "cost_profiles.toml")) + hypo
     digest_src = {
         "code": CODE_VERSION, "stride": a.stride, "seed": a.seed,
         "cells": [[c.side, c.stop_bp, c.tp_ratio, c.horizon] for c in cells],
-        "costs": [[c.name, c.entry_bp, c.tp_exit_bp, c.stop_exit_bp, c.time_exit_bp] for c in costs],
+        "costs": [[c.name, c.entry_bp, c.tp_exit_bp, c.stop_exit_bp, c.time_exit_bp, c.hypothetical]
+                  for c in costs],
         "inputs": [[f.name, (f.with_name(f.name + ".CHECKSUM")).read_text(encoding="ascii").split()[0]]
                    for sym in sorted(files) for f in files[sym]],
     }

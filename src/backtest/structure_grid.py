@@ -37,6 +37,7 @@ class CostCase:
     time_exit_bp: float
     sensitivity: bool = False       # not representable in CostScenario (exit_liquidity is locked to taker)
     reference_only: bool = False    # not an executable venue for the operator (L1: UK spot, long/flat)
+    hypothetical: bool = False      # W0b what-if input (specs/07): NOT the fees of any venue
 
     def exit_bp(self, reason: int) -> float:
         return {TP: self.tp_exit_bp, STOP: self.stop_exit_bp, TIME: self.time_exit_bp}[reason]
@@ -56,6 +57,21 @@ def cost_cases(profiles: Mapping[str, CostScenario]) -> list[CostCase]:
         if name == "uk_spot_limit":
             # SENSITIVITY: a resting TP limit fills as maker in reality; stop and time exits stay taker.
             out.append(CostCase(f"{name}+maker_tp", entry, _leg(p, "maker"), exit_, exit_, sensitivity=True))
+    return out
+
+
+def hypothetical_cases(round_trips_bp: Sequence[float]) -> list[CostCase]:
+    """W0b what-if costs (specs/07_w0b_cost_sweep.md): N bp round trip → N/2 on entry and N/2 on every exit leg.
+
+    Operator-supplied sweep inputs, labelled HYPOTHETICAL everywhere. They are never venue data and never a profile.
+    """
+    out = []
+    for rt in round_trips_bp:
+        rt = float(rt)
+        if not (0 < rt <= 500):
+            raise ValueError(f"hypothetical round trip must be in (0, 500] bp, got {rt:g}")
+        half = rt / 2
+        out.append(CostCase(f"hypo_rt{rt:g}", half, half, half, half, hypothetical=True))
     return out
 
 
@@ -401,7 +417,8 @@ def _f(x: float, nd: int = 4) -> str:
     return "nan" if x != x else ("inf" if x == float("inf") else f"{x:.{nd}f}")
 
 
-CSV_HEADER = ("symbol,side,stop_bp,tp_ratio,horizon_bars,cost,sensitivity,reference_only,n,n_ind,dropped_gap,"
+CSV_HEADER = ("symbol,side,stop_bp,tp_ratio,horizon_bars,cost,sensitivity,reference_only,hypothetical,n,n_ind,"
+              "dropped_gap,"
               "dropped_incomplete,pct_tp,pct_stop,pct_time,win_rate,win_lo,win_hi,tp_r,b,p_be,lift_needed,ev_r,"
               "ev_lo,ev_hi,drift_dominated,verdict,halves")
 
@@ -414,7 +431,7 @@ def render_csv(g: GridResult) -> str:
         halves = ";".join(f"{lab}:{n}:{_f(wr)}:{_f(lf)}" for lab, n, wr, lf in r.halves)
         lines.append(",".join([
             r.symbol, r.cell.side, str(r.cell.stop_bp), _f(r.cell.tp_ratio, 1), str(r.cell.horizon), r.cost,
-            str(c.sensitivity).lower(), str(c.reference_only).lower(), str(r.n), str(r.n_ind), str(r.dropped_gap),
+            str(c.sensitivity).lower(), str(c.reference_only).lower(), str(c.hypothetical).lower(), str(r.n), str(r.n_ind), str(r.dropped_gap),
             str(r.dropped_incomplete), _f(r.pct_tp), _f(r.pct_stop), _f(r.pct_time), _f(r.win_rate),
             _f(r.win_ci[0]), _f(r.win_ci[1]), _f(r.tp_r), _f(r.b), _f(r.p_be), _f(r.lift_needed), _f(r.ev_r),
             _f(r.ev_ci[0]), _f(r.ev_ci[1]), str(r.drift_dominated).lower(), r.verdict, halves]))
@@ -458,6 +475,8 @@ def render_markdown(g: GridResult, meta: Mapping[str, object]) -> str:
         f"{CANDIDATE_LIFT * 100:.0f} pts in every half-year with ≥ {MIN_HALF_N} independent outcomes, not just on "
         "average.",
         "- A signal-free win rate is a floor, not a forecast. The lift is what a signal must ADD, out of sample.",
+        *(["- `hypo_rt<N>` rows are a HYPOTHETICAL cost sweep: N bp round trip split evenly across entry and exit. "
+           "They are what-if inputs, not fees of any venue."] if any(c.hypothetical for c in g.costs) else []),
         "",
         "## Verdict rule",
         "",
@@ -480,11 +499,13 @@ def render_markdown(g: GridResult, meta: Mapping[str, object]) -> str:
             out.append(f"| {r.cost} | {r.cell.side} | {r.cell.stop_bp} | {r.cell.tp_ratio:.1f} | {r.cell.horizon} | "
                        f"{r.win_rate * 100:.1f} | {r.p_be * 100:.1f} | {_pts(r.lift_needed)} | {_f(r.ev_r, 3)} "
                        f"[{_f(r.ev_ci[0], 3)}, {_f(r.ev_ci[1], 3)}] | {r.n_ind} |")
+    out += _sweep_section(g, pooled)
     out += ["", "## Lift needed, long side, both symbols pooled (pts; C/M/I = verdict; * = drift-dominated)", "",
             "`TP<0`: the take-profit is smaller than the round-trip cost, so even a winning trade loses money.", ""]
-    for cname in sorted(cmap):
+    for cname in sorted(cmap, key=lambda n: (cmap[n].hypothetical, cmap[n].entry_bp + cmap[n].tp_exit_bp, n)):
         c = cmap[cname]
-        tag = " — SENSITIVITY" if c.sensitivity else (" — reference only" if c.reference_only else "")
+        tag = (" — HYPOTHETICAL (not venue data)" if c.hypothetical else
+               " — SENSITIVITY" if c.sensitivity else (" — reference only" if c.reference_only else ""))
         out += [f"### {cname}{tag}", "",
                 f"Per-leg cost bp: entry {c.entry_bp:g}, TP exit {c.tp_exit_bp:g}, stop exit {c.stop_exit_bp:g}, "
                 f"time exit {c.time_exit_bp:g}.", "",
@@ -506,3 +527,30 @@ def render_markdown(g: GridResult, meta: Mapping[str, object]) -> str:
         out.append("")
     out += ["Full per-symbol and short-side detail, CIs and half-year splits are in the matching `.csv`.", ""]
     return "\n".join(out)
+
+
+def _sweep_section(g: GridResult, pooled: Sequence[CellResult]) -> list[str]:
+    """W0b: best pooled LONG cell per hypothetical round trip, in numeric order, plus the CANDIDATE threshold."""
+    hyp = sorted((c for c in g.costs if c.hypothetical), key=lambda c: c.entry_bp + c.tp_exit_bp)
+    if not hyp:
+        return []
+    out = ["", "## Cost sweep (hypothetical, long side, pooled)", "",
+           "What-if round-trip costs, not venue data. The lowest lift needed over all long shapes at each cost.", "",
+           "| round trip bp | best cell (stop bp / TP:stop / horizon bars) | lift pts | verdict | CANDIDATE cells | "
+           "MARGINAL cells |", "|---|---|---|---|---|---|"]
+    top = None
+    for c in hyp:
+        rows = [r for r in pooled if r.cost == c.name and r.cell.side == "long"]
+        if not rows:
+            continue
+        best = min(rows, key=lambda r: (r.lift_needed if r.lift_needed == r.lift_needed else float("inf"), r.cell))
+        n_c = sum(r.verdict == "CANDIDATE" for r in rows)
+        n_m = sum(r.verdict == "MARGINAL" for r in rows)
+        rt = c.entry_bp + c.tp_exit_bp
+        if n_c:
+            top = rt
+        out.append(f"| {rt:g} | {best.cell.stop_bp} / {best.cell.tp_ratio:.1f} / {best.cell.horizon} | "
+                   f"{_pts(best.lift_needed)} | {best.verdict} | {n_c} | {n_m} |")
+    out += ["", "Highest swept round trip with a long CANDIDATE: "
+            + (f"{top:g} bp" if top is not None else "none in the swept range")]
+    return out
