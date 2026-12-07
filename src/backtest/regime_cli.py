@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 from src.backtest import regime_timing as rt
-from src.backtest.daily_bars import aggregate_daily, cross_check
+from src.backtest.daily_bars import aggregate_daily, cross_check, patch_from_reference
 from src.backtest.structure_cli import _data_dir, _inside, months
 from src.backtest.structure_grid import CostCase, cost_cases
 from src.common.config import project_root
@@ -26,7 +26,7 @@ from src.execution.costs import load_cost_profiles
 from src.marketdata import binance_history as bh
 from src.review.candidates import write_report
 
-CODE_VERSION = "r1-regime-timing/1"
+CODE_VERSION = "r1-regime-timing/2"
 PAIRS = {"BTC": "BTCUSDT", "ETH": "ETHUSDT"}
 # Hyperliquid base-tier spot fees (maker 4.0 bp, taker 7.0 bp) + the repo's 1 bp slippage assumption; spec 10 §4.
 FEE_SOURCE = "https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees (retrieved 2026-12-07)"
@@ -84,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         _err("error: missing or corrupt cached months (offline): " + ", ".join(missing))
         return 2
 
-    daily, checks, dropped, short = {}, [], 0, 0
+    daily, checks, dropped, short, patched = {}, [], 0, 0, []
     try:
         for sym in PAIRS:
             kl = []
@@ -92,10 +92,12 @@ def main(argv: list[str] | None = None) -> int:
                 ks, n = bh.parse_klines_lenient(f, 300)
                 kl += ks
                 dropped += n
-            bars = aggregate_daily(kl)
-            short += sum(b.n_5m < 288 for b in bars)
+            bars, _ = aggregate_daily(kl, allow_missing_days=True)
             ref = [k for f in files[(sym, "1d")] for k in bh.parse_klines(f, 86_400)]
             cc = cross_check(bars, ref)
+            bars, fixed = patch_from_reference(bars, ref, min_n=144)
+            short += sum(0 < b.n_5m < 288 for b in bars)
+            patched += [f"{sym} {d}" for d in fixed]
             checks.append(f"{sym}: max relative close difference {cc.max_rel:.2e}, p99 {cc.p99_rel:.2e}, "
                           f"{len(cc.flagged)} days > 0.10 % ({cc.n_compared} compared)")
             daily[sym] = bars
@@ -121,7 +123,8 @@ def main(argv: list[str] | None = None) -> int:
                              for key in sorted(files) for f in files[key]]}
     digest = hashlib.sha256(json.dumps(digest_src, sort_keys=True).encode()).hexdigest()
     meta = {"symbols": ",".join(PAIRS), "days": len(next(iter(daily.values()))), "cross_check": "; ".join(checks),
-            "dropped_rows": dropped, "short_days": short, "digest": digest[:16], "fee_source": FEE_SOURCE}
+            "dropped_rows": dropped, "short_days": short,
+            "patched": ", ".join(patched) or "none", "digest": digest[:16], "fee_source": FEE_SOURCE}
     outputs = {"md": rt.render_markdown(res, meta), "csv": rt.render_csv(res)}
     reports = (a.reports_dir or root / "reports").resolve()
     reports.mkdir(parents=True, exist_ok=True)

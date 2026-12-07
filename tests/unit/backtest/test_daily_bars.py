@@ -161,3 +161,50 @@ def test_cross_check_with_no_overlap_raises() -> None:
     db, daily, _ = _daily_and_ref()
     with pytest.raises(DataIntegrityError):
         db.cross_check(daily, [_ref_daily(date(2024, 3, 10), 1.0)])
+
+
+# ----------------------------------------------------------------------------- outage patching (deviation from spec 11 §1, disclosed)
+def test_aggregate_daily_lenient_leaves_gap_days_for_patching() -> None:
+    from datetime import date, datetime, timedelta, timezone
+
+    from src.marketdata.binance_history import Kline
+
+    db = impl("src.backtest.daily_bars")
+    t0 = datetime(2018, 2, 7, tzinfo=timezone.utc)
+
+    def k(t):
+        return Kline(t, t + timedelta(minutes=5), 1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 1)
+
+    ks = [k(t0 + timedelta(minutes=5 * i)) for i in range(288)]
+    ks += [k(t0 + timedelta(days=2, minutes=5 * i)) for i in range(288)]
+    bars, missing = db.aggregate_daily(ks, allow_missing_days=True)
+    assert [b.day for b in bars] == [date(2018, 2, 7), date(2018, 2, 9)] and missing == [date(2018, 2, 8)]
+
+
+def test_patch_from_reference_fills_missing_and_thin_days() -> None:
+    from datetime import date, datetime, timedelta, timezone
+
+    from src.marketdata.binance_history import Kline
+
+    db = impl("src.backtest.daily_bars")
+    d = [date(2018, 2, 7), date(2018, 2, 8), date(2018, 2, 10)]
+    bars = [db.DailyBar(d[0], 1, 2, 0.5, 1.5, 288), db.DailyBar(d[1], 1, 1, 1, 1, 5), db.DailyBar(d[2], 3, 4, 2, 3, 288)]
+    ref = [Kline(datetime(2018, 2, 7 + i, tzinfo=timezone.utc), datetime(2018, 2, 8 + i, tzinfo=timezone.utc),
+                 10 + i, 20 + i, 5 + i, 15 + i, 1.0, 0.5, 1) for i in range(4)]
+    out, patched = db.patch_from_reference(bars, ref, min_n=144)
+    assert [b.day for b in out] == [date(2018, 2, 7) + timedelta(days=i) for i in range(4)]
+    assert out[0] == bars[0] and out[3] == bars[2]                    # healthy days untouched
+    assert (out[1].open, out[1].close, out[1].n_5m) == (11, 16, 0)     # thin day replaced by the reference
+    assert (out[2].open, out[2].close, out[2].n_5m) == (12, 17, 0)     # missing day filled
+    assert patched == [date(2018, 2, 8), date(2018, 2, 9)]
+
+
+def test_patch_without_reference_raises() -> None:
+    from datetime import date
+
+    from src.common.errors import DataIntegrityError
+
+    db = impl("src.backtest.daily_bars")
+    bars = [db.DailyBar(date(2018, 2, 7), 1, 1, 1, 1, 288), db.DailyBar(date(2018, 2, 9), 1, 1, 1, 1, 288)]
+    with pytest.raises(DataIntegrityError):
+        db.patch_from_reference(bars, [], min_n=144)

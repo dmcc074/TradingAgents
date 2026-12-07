@@ -51,8 +51,13 @@ def _utc_day(k: Kline) -> date:
     return k.open_ts.astimezone(UTC).date()
 
 
-def aggregate_daily(klines: Sequence[Kline]) -> list[DailyBar]:
-    """Aggregate strictly increasing 5 m klines into one ``DailyBar`` per UTC calendar day."""
+def aggregate_daily(klines: Sequence[Kline], *, allow_missing_days: bool = False):
+    """Aggregate strictly increasing 5 m klines into one ``DailyBar`` per UTC calendar day.
+
+    By default a whole missing UTC day raises. With ``allow_missing_days`` the result is ``(bars, missing_days)`` so
+    the caller can fill those days from an official reference (``patch_from_reference``) and report them.
+    """
+    missing_days: list[date] = []
     if not klines:
         raise DataIntegrityError("aggregate_daily: no klines")
     for prev, cur in zip(klines, klines[1:]):
@@ -73,13 +78,41 @@ def aggregate_daily(klines: Sequence[Kline]) -> list[DailyBar]:
         d = _utc_day(k)
         if d != day:
             flush()
-            if d != day + timedelta(days=1):
+            if d != day + timedelta(days=1) and allow_missing_days:
+                missing_days += [day + timedelta(days=i) for i in range(1, (d - day).days)]
+            elif d != day + timedelta(days=1):
                 raise DataIntegrityError(f"aggregate_daily: no 5 m bars for UTC day(s) {day + timedelta(days=1)}"
                                          f" .. {d - timedelta(days=1)}")
             day, group = d, []
         group.append(k)
     flush()
-    return out
+    return (out, missing_days) if allow_missing_days else out
+
+
+def patch_from_reference(daily: Sequence[DailyBar], ref: Sequence[Kline], *, min_n: int = 144
+                         ) -> tuple[list[DailyBar], list[date]]:
+    """Fill missing UTC days, and replace days with fewer than ``min_n`` 5 m bars, by the reference 1 d bar.
+
+    Exchange outages (e.g. Binance 2018-02-08/09) leave days whose 5 m close is not the day's close. Patched bars
+    carry ``n_5m = 0`` and every patched day is returned so the report can list it. No reference bar → raises.
+    Deviation from specs/11 §1 (which raised on any missing day), disclosed in the R1 report.
+    """
+    by_day = {_utc_day(k): k for k in ref}
+    have = {b.day: b for b in daily}
+    out: list[DailyBar] = []
+    patched: list[date] = []
+    d, last = daily[0].day, daily[-1].day
+    while d <= last:
+        b = have.get(d)
+        if b is None or b.n_5m < min_n:
+            k = by_day.get(d)
+            if k is None:
+                raise DataIntegrityError(f"patch_from_reference: day {d} is missing or thin and has no reference bar")
+            b = DailyBar(d, k.open, k.high, k.low, k.close, 0)
+            patched.append(d)
+        out.append(b)
+        d += timedelta(days=1)
+    return out, patched
 
 
 def cross_check(daily: Sequence[DailyBar], ref: Sequence[Kline], *, flag_rel: float = 0.0010) -> CrossCheck:

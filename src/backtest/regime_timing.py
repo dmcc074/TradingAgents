@@ -366,7 +366,9 @@ def render_markdown(res: R1Result, meta: Mapping[str, object]) -> str:
         f"- Symbols: {meta.get('symbols')}; evaluation window {res.window[0]} → {res.window[1]} "
         f"({meta.get('days')} days on the full data); supplementary SMA window from {res.supplementary_start}.",
         f"- Daily bars aggregated from Binance spot 5 m; irregular outage rows dropped: {meta.get('dropped_rows')}; "
-        f"days with fewer than 288 five-minute bars: {meta.get('short_days')}.",
+        f"days with fewer than 288 five-minute bars: {meta.get('short_days')}. Exchange-outage days (missing, or fewer "
+        f"than 144 five-minute bars) replaced by Binance's official 1 d bar (deviation from spec 11 §1): "
+        f"{meta.get('patched', 'none')}.",
         f"- Cross-check against Binance 1 d closes: {meta.get('cross_check')}",
         f"- Paired stationary bootstrap: {res.n_boot} resamples, mean block {MEAN_BLOCK} days, seed {res.seed}; "
         f"intervals are 98.75 % (Bonferroni over {len(RULES)} rules). Input digest `{meta.get('digest')}`.",
