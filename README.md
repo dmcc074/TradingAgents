@@ -226,7 +226,7 @@ sudo journalctl -u ta-recorder -n 20 --no-pager
 ```
 
 The trader's heartbeat (latest mode transition, wake check, decision or metrics bucket in the journal) is shown in
-the dashboard's *Trader heartbeat* tile (§9.4). `--status` (§3) shows the mode, decisions in the last 24 h and
+the dashboard header (`running · <clock> · hb <age>`; the mascot's eyes close when it goes stale, §9.4). `--status` (§3) shows the mode, decisions in the last 24 h and
 recorder health. A stale heartbeat, or `recorder unhealthy or stale`, is a fault. "Decisions with regime `crisis`
 and no fills" is not.
 
@@ -298,6 +298,15 @@ Host dmccserver
 
 Then run `ssh dmccserver` (or `ssh -N dmccserver` for a tunnel without a shell) and open http://127.0.0.1:18080.
 The dashboard has no authentication. Never expose it beyond loopback; the SSH tunnel is the access path.
+
+Reading the page: the left rail is one card per stage (recorder → wake filter → Jev → risk gates → sizer →
+executor → journal → equity → you), each with the rule it never breaks and its latest action; a card glows when
+that action changes. *Live flow* animates new events through the pipeline. The *Log* and `tail -f` panels list the
+last 24 h newest-last, and every row carries its reason: `SKIP` (stagnant bars, collapsed per run), `FILTERED` /
+`ESCALATE` (gate code + detail), `ENTER` (notional as a share of equity), `HOLD` (fallback), `PENDING` /
+`UNGATED` (a Jev decision with no gate verdict: in flight, or the risk engine failed), `EXIT` (net P&L), `MODE`.
+*Result* scales start vs now against the 15 % hard-halt level. Positions, all trades and Jev telemetry are under
+*Desk*, with the equity and drawdown curves. The theme follows the OS on first visit; the `theme` button switches it and the choice is remembered.
 
 ### 9.5 Alerts, journal backups and event retention
 
