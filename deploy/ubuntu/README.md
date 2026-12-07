@@ -14,7 +14,8 @@ Paper only. Live is unreachable in this build (no live venue adapter; `live_guar
    `sudo cp deploy/ubuntu/ta-*.{service,timer} /etc/systemd/system/ && sudo systemctl daemon-reload`
    `sudo systemctl enable --now ta-recorder ta-trader ta-nightly.timer`
 6. Emergency stop: `touch /var/lib/tradingagents/KILL_SWITCH`. The trader flattens and HALTs within about
-   1 s and is not auto-restarted (exit 1). Review the cause before removing the file.
+   1 s and is not auto-restarted (exit 1). Review the cause before removing the file. From the phone: `/kill`
+   (see "Phone kill + daily digest" below).
 7. Restarts resume the saved ladder and paper account (`trader_state` in the journal). After a 15 % drawdown HALT,
    or if the trader refuses to start because of its saved state (exit 2), review it and then run it with the
    trader's environment, so it finds the right journal:
@@ -50,6 +51,83 @@ These need only the system `python3` (stdlib) and read optional settings from `/
   report need this history, so enable it only once disk space forces it: preview with
   `sudo -u ta python3 /opt/tradingagents/deploy/ubuntu/ta_retention.py --days 90 --dry-run`, then
   `sudo systemctl enable --now ta-retention.timer`.
+
+## Phone kill + daily digest (optional; specs/09 W5)
+
+Your phone can **stop** trading (`/kill`) and ask whether the switch is armed (`/status`). Each morning it gets a
+short digest. It can never clear the switch: clearing stays local (step 6 above). The phone talks to a
+self-hosted [ntfy](https://docs.ntfy.sh) server on this machine. ntfy listens on `127.0.0.1` only, and the phone
+reaches it through `tailscale serve` (HTTPS, reachable from your tailnet only). Never use `tailscale funnel`, a port
+forward or a public proxy for it: the kill path must not be reachable from the internet.
+
+**1. ntfy server** (official apt repo; check the key fingerprint is `55BA 774A 6F5E E674 31E4 B6B7 CFDB 962D 4F1E C4AF`):
+
+    sudo mkdir -p /etc/apt/keyrings
+    sudo curl -L -o /etc/apt/keyrings/ntfy.gpg https://archive.ntfy.sh/apt/keyring.gpg
+    gpg --show-keys /etc/apt/keyrings/ntfy.gpg                 # compare the fingerprint above
+    echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/ntfy.gpg] https://archive.ntfy.sh/apt stable main" | sudo tee /etc/apt/sources.list.d/ntfy.list
+    sudo apt update && sudo apt install ntfy
+    sudo cp deploy/ubuntu/ntfy-server.yml /etc/ntfy/server.yml   # then set base-url (step 2)
+    sudo systemctl enable --now ntfy && sudo systemctl restart ntfy
+    ss -ltn | grep 8090                                         # must show 127.0.0.1:8090 only
+
+Check which user the package runs ntfy as (`systemctl show ntfy -p User`). It must be able to write
+`/var/cache/ntfy` and `/var/lib/ntfy`. Check `ntfy serve --help` for the default `visitor-message-daily-limit`
+(the docs disagree).
+
+**2. Tailscale** (on the server and on the phone): install from https://tailscale.com/download, `sudo tailscale up`,
+and in the admin console enable MagicDNS and HTTPS certificates. The machine's `*.ts.net` name is published in
+public certificate-transparency logs, so give it a name that reveals nothing. Then:
+
+    sudo tailscale serve --bg http://127.0.0.1:8090    # persists across reboots
+    tailscale serve status                              # shows https://<machine>.<tailnet>.ts.net → 127.0.0.1:8090
+
+Put that `https://…ts.net` URL in `base-url` in `/etc/ntfy/server.yml` and restart ntfy.
+
+**3. Users, rights and tokens** (deny-all by default; a token carries its user's full rights, so each job has its
+own user):
+
+    sudo ntfy user add phone            # you type a password; the phone logs in with it
+    sudo ntfy user add ta-killbot       # passwords for the two service users are never used: they use tokens
+    sudo ntfy user add ta-digest
+    sudo ntfy access phone ta-cmd rw    # publish commands (rw: the app publishes from a subscribed topic)
+    sudo ntfy access phone ta-ops ro    # receive confirmations and the digest
+    sudo ntfy access ta-killbot ta-cmd ro
+    sudo ntfy access ta-killbot ta-ops wo
+    sudo ntfy access ta-digest ta-ops wo
+    sudo ntfy token add --label=killbot ta-killbot      # → TA_KILLBOT_TOKEN in /etc/tradingagents/ops.env
+    sudo ntfy token add --label=digest ta-digest        # → TA_DIGEST_TOKEN
+
+Reading `ta-cmd` shows the phone only its own commands, so `rw` gives it no extra power. Only `phone` can write
+`ta-cmd`. ntfy messages carry no sender identity, so these rights *are* the authentication.
+
+**4. Units:**
+
+    sudo install -d -o ta -g ta /var/lib/tradingagents/ops
+    sudo cp deploy/ubuntu/ta-killbot.service deploy/ubuntu/ta-digest.* deploy/ubuntu/ta-nightly.service /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now ta-killbot ta-digest.timer
+    journalctl -u ta-killbot -n 5                       # "listening on ta-cmd; kill file …"
+    sudo -u ta bash -c 'cd /opt/tradingagents && TA_DATA_DIR=/var/lib/tradingagents/data KILL_SWITCH_PATH=/var/lib/tradingagents/KILL_SWITCH .venv/bin/python -m src.ops.digest --dry-run'
+
+The listener runs on the system `python3` (stdlib only) and works when the venv is broken. It may create a file in
+`/var/lib/tradingagents` and talk to localhost, nothing else (systemd sandbox). The digest is sent right after the
+nightly review (`OnSuccess=`), or at 07:00 UTC if the review failed, at most once per UTC day.
+
+**5. Phone** (Android, ntfy app from Play or F-Droid): add the server `https://<machine>.<tailnet>.ts.net` with
+the `phone` user and its password, subscribe to `ta-ops` and `ta-cmd`, and turn on *instant delivery*. Self-hosted
+servers do not use Firebase, so instant delivery is a foreground service. Exempt the ntfy app from battery
+optimisation. Tailscale must be connected on the phone for any of this to work. If it is off, SSH + `touch` is
+the fallback.
+
+**6. Drill (do it once, with the trader stopped):** `sudo systemctl stop ta-trader`. From the phone, publish
+`/status` to `ta-cmd`, then `/kill drill`. Expect an urgent "KILL SWITCH TRIPPED" with the screen off, and
+`/var/lib/tradingagents/KILL_SWITCH` to exist. Then `/status` again. Clear it locally (`rm` the file), and only then
+`sudo systemctl start ta-trader`. If the app cannot publish, any HTTP-shortcut app can POST the text to
+`https://<machine>.<tailnet>.ts.net/ta-cmd` with the phone's credentials.
+
+**Revoke** a lost phone: `sudo ntfy user del phone` (and remove the device from the tailnet). A `/kill` older than
+`TA_KILL_MAX_AGE_S` (10 min) is ignored, so a queued message cannot re-trip the switch after you cleared it.
 
 ## Monitoring dashboard (optional, read-only)
 

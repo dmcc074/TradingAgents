@@ -100,8 +100,11 @@ Residual risks (accepted, documented):
 
 | Topic | Direction | `phone` | `ta-killbot` | `ta-digest` |
 |---|---|---|---|---|
-| `ta-cmd` | phone → server | write-only | read-only | — |
+| `ta-cmd` | phone → server | read-write¹ | read-only | — |
 | `ta-ops` | server → phone | read-only | write-only | write-only |
+
+¹ Refined in T5 (was write-only): the Android app publishes from a subscribed topic, which needs read. Reading
+`ta-cmd` shows the phone only its own commands, so this adds no power.
 
 All other access is denied (`auth-default-access: deny-all`). No admin user is needed day to day: `ntfy user` /
 `ntfy access` run as root on the server against the auth file.

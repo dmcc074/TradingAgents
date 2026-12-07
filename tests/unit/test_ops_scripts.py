@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import sqlite3
+import sys
 from datetime import date
 from pathlib import Path
 from types import ModuleType
@@ -22,6 +23,7 @@ def _load(name: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, DEPLOY / f"{name}.py")
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod                     # dataclasses resolve annotations through sys.modules
     spec.loader.exec_module(mod)
     return mod
 
@@ -148,3 +150,124 @@ def test_units_wire_alerts_and_point_at_real_scripts() -> None:
     readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
     install = [line for line in readme.splitlines() if "systemctl enable --now" in line and "ta-recorder" in line]
     assert install and not any("ta-retention" in line for line in install)
+
+
+# ---------------------------------------------------------------- W5: phone kill + daily digest (specs/10 T5)
+def _unit(name: str) -> dict[str, list[str]]:
+    """key → values for every `Key=Value` line of a unit file (comments ignored)."""
+    out: dict[str, list[str]] = {}
+    for line in (DEPLOY / name).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith(("#", ";", "[")) and "=" in line:
+            k, v = line.split("=", 1)
+            out.setdefault(k.strip(), []).append(v.strip())
+    return out
+
+
+KILL_PATH = "/var/lib/tradingagents/KILL_SWITCH"
+
+
+def test_killbot_unit_sandbox() -> None:
+    u = _unit("ta-killbot.service")
+    assert u["ExecStart"] == ["/usr/bin/python3 /opt/tradingagents/deploy/ubuntu/ta_killbot.py"]
+    assert u["User"] == ["ta"] and u["Restart"] == ["on-failure"] and u["RestartSec"] == ["30"]
+    assert u["OnFailure"] == ["ta-alert@%n.service"]
+    assert u["EnvironmentFile"] == ["-/etc/tradingagents/ops.env"]           # never trader.env (Jev API key)
+    for key, value in (("ProtectSystem", "strict"), ("ProtectHome", "true"), ("PrivateTmp", "true"),
+                       ("NoNewPrivileges", "true"), ("ReadWritePaths", "/var/lib/tradingagents"),
+                       ("InaccessiblePaths", "/var/lib/tradingagents/data"),
+                       ("RestrictAddressFamilies", "AF_INET AF_INET6"), ("IPAddressAllow", "localhost"),
+                       ("IPAddressDeny", "any")):
+        assert u.get(key) == [value], key
+    assert "ntfy.service" in " ".join(u["After"])
+    assert (DEPLOY / "ta_killbot.py").is_file()
+
+
+def test_digest_unit_and_timer() -> None:
+    u = _unit("ta-digest.service")
+    assert u["Type"] == ["oneshot"] and u["User"] == ["ta"]
+    assert u["ExecStart"] == ["/opt/tradingagents/.venv/bin/python -m src.ops.digest"]
+    assert f"KILL_SWITCH_PATH={KILL_PATH}" in u["Environment"]
+    assert "TA_DATA_DIR=/var/lib/tradingagents/data" in u["Environment"]
+    assert u["EnvironmentFile"] == ["-/etc/tradingagents/ops.env"]
+    assert u["ReadOnlyPaths"] == ["/var/lib/tradingagents"]
+    assert u["ReadWritePaths"] == ["/var/lib/tradingagents/ops"]               # only its once-a-day marker
+    assert u["ProtectSystem"] == ["strict"] and u["IPAddressAllow"] == ["localhost"] and u["IPAddressDeny"] == ["any"]
+    assert u["OnFailure"] == ["ta-alert@%n.service"]
+    t = _unit("ta-digest.timer")
+    assert t["OnCalendar"] == ["*-*-* 07:00:00 UTC"] and t["Persistent"] == ["true"]
+    assert _unit("ta-nightly.service")["OnSuccess"] == ["ta-digest.service"]
+
+
+def test_no_new_unit_can_write_config() -> None:
+    for name in ("ta-killbot.service", "ta-digest.service"):
+        rw = " ".join(_unit(name).get("ReadWritePaths", []))
+        assert "/opt/tradingagents" not in rw and "/etc" not in rw, name
+
+
+def _ntfy_config() -> dict[str, str]:
+    out = {}
+    for line in (DEPLOY / "ntfy-server.yml").read_text(encoding="utf-8").splitlines():
+        if line.strip() and not line.lstrip().startswith("#") and ":" in line:
+            k, v = line.split(":", 1)
+            out[k.strip()] = v.strip().strip('"')
+    return out
+
+
+def test_ntfy_config_is_private() -> None:
+    c = _ntfy_config()
+    assert c["listen-http"] == "127.0.0.1:8090"                              # loopback only (I10)
+    assert c["auth-default-access"] == "deny-all"
+    assert c["behind-proxy"] == "true"
+    assert c["cache-file"] and c["auth-file"]
+    assert c["base-url"].startswith("https://") and c["base-url"].endswith(".ts.net")
+    assert "listen-https" not in c and "upstream-base-url" not in c and "firebase-key-file" not in c
+
+
+def _env_example() -> dict[str, str]:
+    out = {}
+    for line in (DEPLOY / "ops.env.example").read_text(encoding="utf-8").splitlines():
+        if line.strip() and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            out[k] = v
+    return out
+
+
+def test_ops_env_example_has_w5_keys_and_no_secrets() -> None:
+    e = _env_example()
+    assert e["TA_NTFY_URL"] == "http://127.0.0.1:8090"
+    assert e["TA_KILLBOT_TOKEN"] == "" and e["TA_DIGEST_TOKEN"] == ""            # never a real token
+    assert e["TA_OPS_STATE_DIR"] == "/var/lib/tradingagents/ops" and e["TA_KILL_MAX_AGE_S"] == "600"
+
+
+def test_kill_switch_path_is_consistent() -> None:
+    kb = _load("ta_killbot")
+    paths = {
+        "ops.env.example": _env_example()["TA_KILL_SWITCH_PATH"],
+        "ta_killbot default": kb.DEFAULT_KILL_PATH,
+        "ta-digest.service": next(v.split("=", 1)[1] for v in _unit("ta-digest.service")["Environment"]
+                                  if v.startswith("KILL_SWITCH_PATH=")),
+        "dashboard.service": next(line.split("KILL_SWITCH_PATH=", 1)[1].strip() for line in
+                                  (DEPLOY.parent / "dashboard.service").read_text(encoding="utf-8").splitlines()
+                                  if "KILL_SWITCH_PATH=" in line),
+        "ta-trader.service comment": next(line.split("KILL_SWITCH_PATH=", 1)[1].split()[0] for line in
+                                          (DEPLOY / "ta-trader.service").read_text(encoding="utf-8").splitlines()
+                                          if "KILL_SWITCH_PATH=" in line),
+    }
+    assert set(paths.values()) == {KILL_PATH}, paths
+
+
+def test_readme_documents_w5_and_never_enables_funnel() -> None:
+    readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
+    assert "## Phone kill + daily digest" in readme
+    assert "tailscale serve --bg http://127.0.0.1:8090" in readme
+    for line in readme.splitlines():
+        if "tailscale funnel" in line.lower():
+            assert "never" in line.lower(), line
+    assert "55BA 774A 6F5E E674 31E4 B6B7 CFDB 962D 4F1E C4AF" in readme          # ntfy apt key fingerprint
+    for perm in ("ntfy access phone ta-cmd rw", "ntfy access phone ta-ops ro",
+                 "ntfy access ta-killbot ta-cmd ro", "ntfy access ta-killbot ta-ops wo",
+                 "ntfy access ta-digest ta-ops wo"):
+        assert perm in readme, perm
+    install = [line for line in readme.splitlines() if "systemctl enable --now" in line and "ta-killbot" in line]
+    assert install and all("ta-digest.timer" in line for line in install)

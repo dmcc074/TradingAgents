@@ -1,0 +1,39 @@
+[Unit]
+Description=TradingAgents phone kill listener (ntfy /kill creates the kill-switch file; it can never clear it)
+Documentation=file:///opt/tradingagents/specs/09_w5_operator_ops.md
+After=network-online.target ntfy.service
+Wants=network-online.target
+# Never Requires= ntfy or the trader: the listener failing must not touch trading. If ntfy is down for 10 min it
+# exits 3, a rejected token exits 2, a failed trip exits 4: each raises the webhook alert, then it retries in 30 s.
+OnFailure=ta-alert@%n.service
+
+[Service]
+Type=simple
+User=ta
+WorkingDirectory=/opt/tradingagents
+# Tokens and the kill-switch path come from ops.env. Never trader.env: the listener must not see the Jev API key.
+EnvironmentFile=-/etc/tradingagents/ops.env
+# System python on purpose (stdlib only): the phone kill must work when the project venv is what broke.
+ExecStart=/usr/bin/python3 /opt/tradingagents/deploy/ubuntu/ta_killbot.py
+Restart=on-failure
+RestartSec=30
+
+# ---- sandbox: it can create a file in /var/lib/tradingagents, reach localhost, and nothing else ----
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/tradingagents
+InaccessiblePaths=/var/lib/tradingagents/data
+RestrictAddressFamilies=AF_INET AF_INET6
+IPAddressAllow=localhost
+IPAddressDeny=any
+CapabilityBoundingSet=
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=32M
+
+[Install]
+WantedBy=multi-user.target
