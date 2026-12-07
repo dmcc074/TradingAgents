@@ -117,3 +117,21 @@ def test_month_range_validation(tmp_path: Path, data: Path) -> None:
         cli.months("2025-03", "2025-01")
     with pytest.raises(ValueError):
         cli.months("2025-13", "2025-14")
+
+
+def test_irregular_rows_are_dropped_and_reported(tmp_path: Path, data: Path) -> None:
+    cli = impl("src.backtest.structure_cli")
+    z = next((data / "history").rglob("BTCUSDT-5m-2025-01.zip"))
+    with zipfile.ZipFile(z) as zf:
+        rows = zf.read(zf.namelist()[0]).decode().splitlines()
+    o = int(rows[100].split(",")[0])
+    rows[100] = f"{o},1,2,0.5,1.5,1.0,{o + 14_838},1,1,0.5,0.5,0"            # truncated outage bar
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("x.csv", "\n".join(rows) + "\n")
+    z.write_bytes(buf.getvalue())
+    (z.with_name(z.name + ".CHECKSUM")).write_text(f"{hashlib.sha256(buf.getvalue()).hexdigest()}  {z.name}\n")
+    reports = tmp_path / "reports"
+    assert cli.main(_args(data, reports)) == 0
+    md = next(reports.glob("*.md")).read_text(encoding="utf-8")
+    assert "irregular rows dropped: 1" in md

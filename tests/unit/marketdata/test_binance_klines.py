@@ -148,3 +148,27 @@ def test_cached_file_tampered_is_invalid(tmp_path: Path, monkeypatch: pytest.Mon
     out = bh.download_monthly("spot", "BTCUSDT", "5m", 2024, 12, tmp_path / "cache")
     out.write_bytes(body + b"x")
     assert not bh.cached_monthly_valid(out)
+
+
+def test_lenient_parse_drops_and_counts_irregular_rows(tmp_path: Path) -> None:
+    """Real 2018-2023 files carry truncated outage bars and a 243-row off-grid stretch (verified 2026-12-07).
+    Lenient mode drops them (they become gaps), counts them, and never shifts or patches a bar."""
+    bh = impl("src.marketdata.binance_history")
+    good = [_row(T_2024 + i * STEP_MS, 1, 2, 0.5, 1.5) for i in range(4)]
+    truncated = f"{T_2024 + 4 * STEP_MS},1,2,0.5,1.5,1.0,{T_2024 + 4 * STEP_MS + 14_838},1,1,0.5,0.5,0"
+    off_grid = f"{T_2024 + 5 * STEP_MS + 123},1,2,0.5,1.5,1.0,{T_2024 + 6 * STEP_MS + 122},1,1,0.5,0.5,0"
+    backwards = f"{T_2024 + 7 * STEP_MS},1,2,0.5,1.5,1.0,{T_2024 + 6 * STEP_MS},1,1,0.5,0.5,0"
+    after = _row(T_2024 + 8 * STEP_MS, 1, 2, 0.5, 1.5)
+    path = _zip(tmp_path / "irr.zip", good + [truncated, off_grid, backwards, after])
+    with pytest.raises(DataIntegrityError):
+        bh.parse_klines(path, 300)                                        # strict stays strict
+    ks, dropped = bh.parse_klines_lenient(path, 300)
+    assert dropped == 3 and len(ks) == 5
+    assert [k.open_ts for k in ks][-1] == datetime(2024, 12, 1, 0, 40, tzinfo=UTC)
+    assert bh.find_gaps(ks, 300) == [(ks[3].close_ts, ks[4].open_ts)]
+
+
+def test_lenient_parse_still_rejects_bad_prices(tmp_path: Path) -> None:
+    bh = impl("src.marketdata.binance_history")
+    with pytest.raises(DataIntegrityError):
+        bh.parse_klines_lenient(_zip(tmp_path / "p.zip", [_row(T_2024, 1, 1.2, 0.5, 1.5)]), 300)

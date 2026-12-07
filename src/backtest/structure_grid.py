@@ -494,7 +494,8 @@ def render_markdown(g: GridResult, meta: Mapping[str, object]) -> str:
         "## Inputs",
         "",
         f"- Symbols: {meta.get('symbols')}; months: {meta.get('months')}; 5 m bars: {meta.get('bars')}; "
-        f"gaps: {meta.get('gaps')}; entry stride: {meta.get('stride')} bars; input digest: `{meta.get('digest')}`",
+        f"gaps: {meta.get('gaps')}; irregular rows dropped: {meta.get('dropped_rows', 0)}; entry stride: "
+        f"{meta.get('stride')} bars; input digest: `{meta.get('digest')}`",
         f"- {g.cells_tested} cells tested (shape × cost case), each also split per symbol. Fees from "
         "`config/cost_profiles.toml`; edge buffer "
         f"{EDGE_BUFFER * 100:.0f} pts (RiskLimits.edge_buffer).",
