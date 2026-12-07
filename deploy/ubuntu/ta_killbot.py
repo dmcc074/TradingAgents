@@ -22,10 +22,14 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from typing import Callable
+from urllib.parse import quote, urlsplit
 
 UTC = timezone.utc
 DEFAULT_URL = "http://127.0.0.1:8090"
@@ -35,6 +39,13 @@ LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
 MAX_REASON = 120
 FUTURE_SKEW_S = 60          # a command stamped further ahead than this is ignored (clock skew or forgery)
 NO_REASON = "no reason given"
+READ_TIMEOUT_S = 120        # ntfy sends a keepalive every 45 s; a silent stream this long is dead
+PUBLISH_TIMEOUT_S = 10
+MAX_LINE = 65_536
+BACKOFF_MIN_S, BACKOFF_MAX_S = 2, 60
+CLEAN_CLOSE_SLEEP_S = 1
+RETRY_AFTER_DEFAULT_S, RETRY_AFTER_MAX_S = 30, 300
+SEEN_MAX = 1_000
 
 
 class ConfigError(ValueError):
@@ -229,5 +240,168 @@ class State:
         os.replace(tmp, path)
 
 
+
+# ---------------------------------------------------------------- HTTP (loopback ntfy)
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: it would carry the Authorization header to another URL."""
+
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
+        return None
+
+
+# No proxies (the server is loopback) and no redirects. https still verifies certificates (I7).
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+Opener = Callable[..., object]
+
+
+def _auth(cfg: Config) -> dict[str, str]:
+    return {"Authorization": f"Bearer {cfg.token}"}
+
+
+def publish(cfg: Config, opener: Opener, title: str, body: str, priority: str, tags: str) -> bool:
+    """POST one message to the ops topic. A failure is logged and returned; it never undoes a trip (K5)."""
+    req = urllib.request.Request(f"{cfg.url}/{cfg.ops_topic}", data=body.encode("utf-8"), method="POST",
+                                 headers={**_auth(cfg), "Title": title, "Priority": priority, "Tags": tags})
+    try:
+        with opener(req, timeout=PUBLISH_TIMEOUT_S):          # type: ignore[operator]
+            return True
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        log(f"publish failed: HTTP {exc.code}")
+    except (OSError, ValueError) as exc:
+        log(f"publish failed: {type(exc).__name__}")
+    return False
+
+
+def _retry_after(headers: object) -> float:
+    raw = getattr(headers, "get", lambda _k: None)("Retry-After")
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return RETRY_AFTER_DEFAULT_S
+    return min(max(value, 1), RETRY_AFTER_MAX_S)
+
+
+def _iso(ts: float | None) -> str:
+    return datetime.fromtimestamp(ts, UTC).isoformat(timespec="seconds") if ts is not None else "none"
+
+
+class TripFailed(Exception):
+    """Creating the kill file failed: alert loudly and exit 4 without marking the command done."""
+
+
+def _act(cfg: Config, opener: Opener, action: Action, msg: Msg, now: float, started: float,
+         prev_cmd: int | None) -> None:
+    if isinstance(action, Ignore):
+        log(f"ignored {msg.id}: {action.reason}")
+    elif isinstance(action, Trip):
+        try:
+            created, first = trip(cfg.kill_path, action.reason, datetime.fromtimestamp(now, UTC))
+        except OSError as exc:
+            log(f"KILL FAILED for {msg.id}: {type(exc).__name__}")
+            publish(cfg, opener, "KILL FAILED - trip it locally now",
+                    f"Could not create {cfg.kill_path} ({type(exc).__name__}). Trading is NOT stopped.\n"
+                    f"SSH in and run: touch {cfg.kill_path}", "5", "rotating_light,warning")
+            raise TripFailed from None
+        if created:
+            log(f"KILL SWITCH TRIPPED by {msg.id}")
+            publish(cfg, opener, "KILL SWITCH TRIPPED",
+                    f"{first}\nThe trader halts on its next check. To resume: rm {cfg.kill_path} on the server, "
+                    f"then restart ta-trader.", "5", "rotating_light")
+        else:
+            log(f"kill from {msg.id}: already tripped")
+            publish(cfg, opener, "Kill switch already tripped", f"Tripped since: {first}", "4", "warning")
+    elif isinstance(action, Status):
+        up = max(0.0, now - started)
+        state = (f"kill switch: TRIPPED\n{read_first_line(cfg.kill_path)}" if cfg.kill_path.exists()
+                 else "kill switch: clear")
+        log(f"status requested by {msg.id}")
+        publish(cfg, opener, "TradingAgents status",
+                f"{state}\nlistener up {int(up // 3600)}h{int(up % 3600 // 60):02d}m\n"
+                f"previous command: {_iso(prev_cmd)}", "3", "information_source")
+    else:
+        log(f"unknown command ignored ({msg.id})")
+        publish(cfg, opener, "Unknown command", "unknown command: only /kill and /status exist", "3", "question")
+
+
+def _since(state: State, now: float, cfg: Config) -> str:
+    if state.last_id and state.last_time is not None and now - state.last_time <= cfg.max_age_s:
+        return state.last_id
+    return str(int(now) - cfg.max_age_s)
+
+
+def run(cfg: Config, *, opener: Opener | None = None, clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep) -> int:
+    """Stream the command topic until a fatal error. 2 = rejected token, 3 = ntfy down too long, 4 = trip failed."""
+    opener = opener or _OPENER.open
+    state = State.load(cfg.state_path)
+    started = last_ok = clock()
+    backoff: float = BACKOFF_MIN_S
+    seen: list[str] = []
+    while True:
+        req = urllib.request.Request(
+            f"{cfg.url}/{cfg.cmd_topic}/json?since={quote(_since(state, clock(), cfg), safe='')}",
+            headers=_auth(cfg))
+        try:
+            with opener(req, timeout=READ_TIMEOUT_S) as resp:      # type: ignore[operator]
+                last_ok, backoff = clock(), BACKOFF_MIN_S
+                while True:
+                    raw = resp.readline(MAX_LINE)
+                    if not raw:
+                        break
+                    last_ok = clock()
+                    if not raw.strip():
+                        continue
+                    msg = parse_line(raw.strip())
+                    if msg is None:
+                        log("malformed line ignored")
+                        continue
+                    if msg.event != "message" or msg.id == state.last_id or msg.id in seen:
+                        continue
+                    now = clock()
+                    _act(cfg, opener, decide(msg, now, cfg), msg, now, started, state.last_time)
+                    state = State(msg.id, msg.time)
+                    state.save(cfg.state_path)
+                    seen.append(msg.id)
+                    del seen[:-SEEN_MAX]
+            log("stream closed; reconnecting")
+            sleep(CLEAN_CLOSE_SLEEP_S)
+            continue
+        except TripFailed:
+            return 4
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code in (401, 403):
+                log(f"ntfy rejected the token (HTTP {exc.code}); exiting")
+                return 2
+            if exc.code == 429:
+                last_ok = clock()
+                delay = _retry_after(exc.headers)
+                log(f"rate limited; retrying in {delay:g} s")
+                sleep(delay)
+                continue
+            log(f"ntfy error: HTTP {exc.code}")
+        except (OSError, ValueError) as exc:
+            log(f"ntfy unreachable ({type(exc).__name__})")
+        if clock() - last_ok > cfg.down_exit_s:
+            log(f"ntfy unreachable for over {cfg.down_exit_s} s; exiting")
+            return 3
+        sleep(backoff)
+        backoff = min(backoff * 2, BACKOFF_MAX_S)
+
+
+def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> int:
+    try:
+        cfg = Config.from_env(dict(os.environ) if env is None else env)
+    except ConfigError as exc:
+        log(f"configuration error: {exc}")
+        return 2
+    if cfg is None:
+        log("not configured (TA_KILLBOT_TOKEN unset); nothing to do")
+        return 0
+    log(f"listening on {cfg.cmd_topic}; kill file {cfg.kill_path}; max command age {cfg.max_age_s} s")
+    return run(cfg)
+
+
 if __name__ == "__main__":
-    sys.exit(0)
+    sys.exit(main(sys.argv[1:]))
