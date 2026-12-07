@@ -287,3 +287,11 @@ def test_run_deterministic(result) -> None:
                    [_cost("hl_spot_maker_in", 6.5), _cost("hl_spot_taker", 8.0)],
                    end=date(2020, 8, 20), seed=0, n_boot=300)
     assert again.verdicts == res.verdicts and again.deltas == res.deltas
+
+
+def test_loyo_single_year_is_nan_and_fails_clause_3() -> None:
+    rt = impl("src.backtest.regime_timing")
+    r = np.random.default_rng(6).normal(0, 0.02, 50)
+    out = rt.loyo(r, r, np.full(50, 2020))
+    assert np.isnan(out[2020][0])
+    assert rt.verdict(_ds(loyo=out), {"BTC": _ds(), "ETH": _ds()})[0] == "FAILS"

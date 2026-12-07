@@ -181,6 +181,9 @@ def loyo(r_rule: np.ndarray, r_hold: np.ndarray, years: np.ndarray) -> dict[int,
     out = {}
     for y in sorted(set(np.asarray(years).tolist())):
         keep = years != y
+        if keep.sum() < 2:                       # a single-year sample cannot be checked: NaN fails clause 3
+            out[int(y)] = (float("nan"), float("nan"))
+            continue
         a, b = metrics(r_rule[keep]), metrics(r_hold[keep])
         out[int(y)] = (a.sharpe - b.sharpe, b.max_dd - a.max_dd)
     return out
@@ -214,7 +217,7 @@ def verdict(port: DeltaStats, coins: Mapping[str, DeltaStats]) -> tuple[str, str
         if bad_coins:
             reasons.append(f"{name} path: fails on {', '.join(bad_coins)} alone")
             continue
-        bad_years = [y for y, v in sorted(port.loyo.items()) if v[k] < 0]
+        bad_years = [y for y, v in sorted(port.loyo.items()) if not v[k] >= 0]   # NaN counts as a failure
         if bad_years:
             reasons.append(f"{name} path: flips sign without {', '.join(map(str, bad_years))}")
             continue
@@ -315,3 +318,126 @@ def run(daily_by_symbol: Mapping[str, Sequence[_Day]], costs: Sequence, *, end: 
             supplementary[(strat, ser)] = metrics(r)
     return R1Result((days[0], days[-1]), days0[sup], tuple(costs), mets, exposure, deltas, verdicts, yearly,
                     supplementary, n_boot, seed)
+
+
+# ----------------------------------------------------------------------------- rendering (T6, deterministic)
+def _f(x: float, nd: int = 3) -> str:
+    return "nan" if x != x else f"{x:.{nd}f}"
+
+
+def _pct(x: float) -> str:
+    return "nan" if x != x else f"{x * 100:.1f} %"
+
+
+STRATS = (*RULES, "hold", "cash")
+CSV_HEADER = ("cost,strategy,series,cagr,vol,sharpe,sortino,max_dd,calmar,"
+              "d_sharpe,d_sharpe_lo,d_sharpe_hi,d_maxdd,d_maxdd_lo,d_maxdd_hi")
+
+
+def render_csv(res: R1Result) -> str:
+    lines = [CSV_HEADER]
+    series = sorted({k[2] for k in res.metrics}, key=lambda s: (s == "PORT", s))
+    for cost in res.costs:
+        for strat in STRATS:
+            for ser in series:
+                m = res.metrics[(cost.name, strat, ser)]
+                d = res.deltas.get((cost.name, strat, ser))
+                tail = (["", "", "", "", "", ""] if d is None else
+                        [_f(d.d_sharpe, 4), _f(d.sharpe_ci[0], 4), _f(d.sharpe_ci[1], 4), _f(d.d_maxdd, 4),
+                         _f(d.maxdd_ci[0], 4), _f(d.maxdd_ci[1], 4)])
+                lines.append(",".join([cost.name, strat, ser, _f(m.cagr, 4), _f(m.vol, 4), _f(m.sharpe, 4),
+                                       _f(m.sortino, 4), _f(m.max_dd, 4), _f(m.calmar, 4), *tail]))
+    return "\n".join(lines) + "\n"
+
+
+def render_markdown(res: R1Result, meta: Mapping[str, object]) -> str:
+    dec = DECISION_COST
+    series = sorted({k[2] for k in res.metrics}, key=lambda s: (s == "PORT", s))
+    coins = [s for s in series if s != "PORT"]
+    out = [
+        "# R1 — Long/flat regime timing vs buy-and-hold",
+        "",
+        "The rules, costs and pass criteria were pre-registered in `specs/10_r1_regime_timing_spec.md` (Gate 1, "
+        "2026-12-07) before any result was seen. They were not changed afterwards. Research output: it never "
+        "recommends trading.",
+        "",
+        "## Inputs",
+        "",
+        f"- Symbols: {meta.get('symbols')}; evaluation window {res.window[0]} → {res.window[1]} "
+        f"({meta.get('days')} days on the full data); supplementary SMA window from {res.supplementary_start}.",
+        f"- Daily bars aggregated from Binance spot 5 m; irregular outage rows dropped: {meta.get('dropped_rows')}; "
+        f"days with fewer than 288 five-minute bars: {meta.get('short_days')}.",
+        f"- Cross-check against Binance 1 d closes: {meta.get('cross_check')}",
+        f"- Paired stationary bootstrap: {res.n_boot} resamples, mean block {MEAN_BLOCK} days, seed {res.seed}; "
+        f"intervals are 98.75 % (Bonferroni over {len(RULES)} rules). Input digest `{meta.get('digest')}`.",
+        f"- Cost per position change (one leg): "
+        + "; ".join(f"`{c.name}` {c.entry_bp:g} bp{' (hypothetical)' if getattr(c, 'hypothetical', False) else ''}"
+                    for c in res.costs)
+        + f". Hyperliquid legs are hypothetical what-if inputs from {meta.get('fee_source')} plus 1 bp slippage, "
+          "not a venue decision. Verdicts use `hl_spot_taker`.",
+        "",
+        f"## Verdicts (spec 10 §6, at `{dec}`)",
+        "",
+        "| rule | verdict | reason |",
+        "|---|---|---|",
+    ]
+    for rule in RULES:
+        v, why = res.verdicts[rule]
+        out.append(f"| {rule} | {v} | {why} |")
+    out += ["", f"## Performance at `{dec}`", ""]
+    for ser in series:
+        out += [f"### {ser}{' (50/50, monthly rebalance)' if ser == 'PORT' else ''}", "",
+                "| strategy | CAGR | vol | Sharpe | Sortino | max DD | Calmar | days long | switches/yr |",
+                "|---|---|---|---|---|---|---|---|---|"]
+        for strat in STRATS:
+            m = res.metrics[(dec, strat, ser)]
+            if ser == "PORT":
+                pin = float(np.mean([res.exposure[(strat, c)][0] for c in coins]))
+                sw = float(np.sum([res.exposure[(strat, c)][1] for c in coins]))
+            else:
+                pin, sw = res.exposure[(strat, ser)]
+            out.append(f"| {strat} | {_pct(m.cagr)} | {_pct(m.vol)} | {_f(m.sharpe, 2)} | {_f(m.sortino, 2)} | "
+                       f"{_pct(m.max_dd)} | {_f(m.calmar, 2)} | {_pct(pin)} | {sw:.1f} |")
+        out.append("")
+    out += [f"## Rule minus buy-and-hold at `{dec}` (98.75 % intervals)", "",
+            "ΔSharpe = rule − hold; ΔMaxDD = hold − rule (positive means a smaller drawdown).", "",
+            "| rule | series | ΔSharpe [CI] | ΔMaxDD [CI] |", "|---|---|---|---|"]
+    for rule in RULES:
+        for ser in series:
+            d = res.deltas[(dec, rule, ser)]
+            out.append(f"| {rule} | {ser} | {_f(d.d_sharpe, 2)} [{_f(d.sharpe_ci[0], 2)}, {_f(d.sharpe_ci[1], 2)}] | "
+                       f"{_pct(d.d_maxdd)} [{_pct(d.maxdd_ci[0])}, {_pct(d.maxdd_ci[1])}] |")
+    years = sorted(next(iter(res.yearly.values())))
+    out += ["", "## Calendar-year returns, 50/50 portfolio", "",
+            "| year | " + " | ".join(STRATS[:-1]) + " |", "|---|" + "---|" * (len(STRATS) - 1)]
+    for y in years:
+        out.append(f"| {y} | " + " | ".join(_pct(res.yearly[(s, 'PORT')][y]) for s in STRATS[:-1]) + " |")
+    out += ["", "## Leave-one-year-out (portfolio ΔSharpe / ΔMaxDD with that year removed)", "",
+            "| year removed | " + " | ".join(RULES) + " |", "|---|" + "---|" * len(RULES)]
+    for y in years:
+        cells = []
+        for rule in RULES:
+            v = res.deltas[(dec, rule, "PORT")].loyo.get(y)
+            cells.append("" if v is None else f"{_f(v[0], 2)} / {_pct(v[1])}")
+        out.append(f"| {y} | " + " | ".join(cells) + " |")
+    out += ["", "## Other cost cases (portfolio)", "", "| cost | strategy | CAGR | Sharpe | max DD |", "|---|---|---|---|---|"]
+    for cost in res.costs:
+        if cost.name == dec:
+            continue
+        for strat in STRATS:
+            m = res.metrics[(cost.name, strat, "PORT")]
+            out.append(f"| {cost.name} | {strat} | {_pct(m.cagr)} | {_f(m.sharpe, 2)} | {_pct(m.max_dd)} |")
+    out += ["", f"## Supplementary window from {res.supplementary_start} (SMA rules only; not used for verdicts)", "",
+            "| strategy | series | CAGR | Sharpe | max DD |", "|---|---|---|---|---|"]
+    for (strat, ser), m in sorted(res.supplementary.items(), key=lambda kv: (kv[0][1] == "PORT", kv[0][1], kv[0][0])):
+        out.append(f"| {strat} | {ser} | {_pct(m.cagr)} | {_f(m.sharpe, 2)} | {_pct(m.max_dd)} |")
+    out += ["", "## Limitations", "",
+            "- The 50/100/200-day and 12-month windows are popular because they worked historically on other assets: "
+            "the rule choice is not free of data snooping, even though nothing was fitted here.",
+            "- About two bear cycles (2018, 2022) are in the sample: thin evidence for regime statistics.",
+            "- Survivorship (survivorship bias): BTC and ETH are the survivors of their cohort.",
+            "- UK Capital Gains Tax applies to every disposal and penalises switching. It is not modelled. Idle cash "
+            "earns 0 %.",
+            "- Binance spot prices stand in for the execution venue; Hyperliquid fees are hypothetical inputs.",
+            ""]
+    return "\n".join(out)
