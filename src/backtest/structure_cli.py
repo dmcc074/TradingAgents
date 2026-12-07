@@ -33,7 +33,7 @@ from src.execution.costs import load_cost_profiles
 from src.marketdata import binance_history as bh
 from src.review.candidates import write_report
 
-CODE_VERSION = "w0-structure-grid/3"
+CODE_VERSION = "w0-structure-grid/4"
 INTERVAL, INTERVAL_S = "5m", 300
 _MONTH = re.compile(r"^(\d{4})-(\d{2})$")
 
@@ -138,10 +138,14 @@ def main(argv: list[str] | None = None) -> int:
         _err("error: missing or corrupt cached months (offline): " + ", ".join(missing))
         return 2
 
-    bars, n_gaps = {}, 0
+    bars, n_gaps, n_dropped = {}, 0, 0
     try:
         for sym in sorted(files):
-            kl = [k for f in files[sym] for k in bh.parse_klines(f, INTERVAL_S)]
+            kl = []
+            for f in files[sym]:
+                ks, dropped = bh.parse_klines_lenient(f, INTERVAL_S)   # outage bars dropped → gaps (specs/08)
+                kl += ks
+                n_dropped += dropped
             if any(b.open_ts <= a_.open_ts for a_, b in zip(kl, kl[1:])):
                 raise bh.DataIntegrityError(f"{sym}: months overlap or are out of order")
             n_gaps += len(bh.find_gaps(kl, INTERVAL_S))
@@ -162,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     digest = hashlib.sha256(json.dumps(digest_src, sort_keys=True).encode()).hexdigest()
     grid = sg.run_grid(bars, cells, costs, stride=a.stride, seed=a.seed)
     meta = {"symbols": ",".join(sorted(bars)), "months": f"{a.start} to {a.end} ({len(span)})",
-            "bars": sum(len(b) for b in bars.values()), "gaps": n_gaps, "stride": a.stride, "digest": digest[:16]}
+            "bars": sum(len(b) for b in bars.values()), "gaps": n_gaps, "dropped_rows": n_dropped, "stride": a.stride, "digest": digest[:16]}
     outputs = {"md": sg.render_markdown(grid, meta), "csv": sg.render_csv(grid)}
 
     reports = (a.reports_dir or root / "reports").resolve()
@@ -180,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote {target}")
     counts = {v: sum(1 for r in grid.results if r.symbol == "ALL" and r.verdict == v)
               for v in ("CANDIDATE", "MARGINAL", "INFEASIBLE")}
-    print(f"pooled cells: {counts}; gaps: {n_gaps}; digest {digest[:16]}")
+    print(f"pooled cells: {counts}; gaps: {n_gaps}; irregular rows dropped: {n_dropped}; digest {digest[:16]}")
     return rc
 
 
