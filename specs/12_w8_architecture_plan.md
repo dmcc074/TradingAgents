@@ -14,7 +14,7 @@ Branch `w8/trade-alerts` (from `w5/operator-ops`, which W8 builds on). Test-firs
 |---|---|---|---|
 | ntfy publish client | `src/ops/ntfy.py` (extracted from `src/ops/digest.py`) | project venv, stdlib only inside | One publish path for the digest and the trade bot (no-redirect, no-proxy opener, URL check, token never logged). The digest keeps its behaviour; its tests stay green unchanged. |
 | Trade notifier | `src/ops/tradebot.py` | project venv | Needs `src.dashboard.reader` (`connect_ro`, `rebuild_trades`, `DashboardReader`) for P&L parity (T5). Not safety-critical, so the venv is fine. The kill path stays stdlib-only in `ta_killbot.py`. |
-| Trade fill ids | `src/dashboard/reader.py` `rebuild_trades` | pure | Additive: each trade dict gains `entry_fill_id` and `exit_fill_id`, so an exit fill maps to its round trip exactly. The dashboard UI ignores the new keys. |
+| Trade fill ids | `src/dashboard/reader.py` `rebuild_trades` + `DashboardReader.closed_trades(db)` | pure | Additive: each trade dict gains `entry_fill_id` and `exit_fill_id`, so an exit fill maps to its round trip exactly. They are **not** added to the page's trade rows: that would break the page's 50 KB payload budget (found in T2). The notifier reads them through `closed_trades`. |
 | Unit | `deploy/ubuntu/ta-tradebot.service` | systemd, long-running | Beside the W5 units. |
 | Config | `deploy/ubuntu/ops.env.example` | env | New keys `TA_TRADES_TOKEN`, `TA_TRADES_TOPIC`, `TA_TRADES_POLL_S`, `TA_TRADES_BURST_MAX`. |
 
@@ -40,9 +40,11 @@ transaction against the trader's WAL.
   ORDER BY id LIMIT ?`. Here `id` is an `INTEGER PRIMARY KEY` and stable.
 - **Mode label** (T6): the `to_mode` of the latest transition into `PAPER_RUNNING` or `LIVE_RUNNING`, giving
   `PAPER` or `LIVE`. With none, the label is `MODE?`, which is visible and never guessed.
-- **Exit P&L and equity**: only when a batch contains a fill that reduces a position, call
-  `DashboardReader(cfg).snapshot()` once for the batch. Its `trades` give the round trip (matched on
-  `exit_fill_id`) and its `account` gives `equity` / `daily_pnl`. This is exactly the dashboard's arithmetic (T5).
+- **Exit P&L and equity**: only when a batch contains a fill that reduces a position:
+  - `DashboardReader(cfg).closed_trades(db)` gives the round trip, matched on `exit_fill_id`;
+  - one `snapshot()` per batch gives `account.equity` / `daily_pnl`.
+
+  Both use exactly the dashboard's arithmetic (T5).
   Cost: one pass over the fills since the account epoch per exit batch. That is acceptable at a few exits a day,
   and the same work the dashboard does per page load.
 
@@ -141,7 +143,8 @@ I/O shell (injected for tests: `sender`, `clock`, `sleep`):
 
 ### T2: Fill ids on round trips (`src/dashboard/reader.py`)
 - Test: `rebuild_trades` sets `entry_fill_id` (first opening fill) and `exit_fill_id` (the fill that returns to
-  flat). Existing `tests/test_dashboard.py` stays green.
+  flat). `closed_trades(db)` exposes them with the same net P&L as the page rows. The page payload is unchanged.
+  Existing `tests/test_dashboard.py` stays green.
 
 ### T3: Notifier pure core (`src/ops/tradebot.py`)
 - Tests (`tests/unit/test_ops_tradebot.py`, temporary journal built with `Journal` and real `FillRecord` /
