@@ -34,6 +34,24 @@ BRIER_LOOKBACK = timedelta(days=30)
 RECORDER_STALE_S = 120                 # same threshold as `python -m src.main --status`
 TRADER_STALE_S = 600                   # the trader persists state / wake decisions at every 5-minute bar close
 _ATTENTION_MODES = {"HALTED", "REFUSED", "DEGRADED", "REDUCE_ONLY", "PAUSED_DAILY", "BOOT", "PREFLIGHT"}
+ACTIVITY_LIMIT = 60
+PENDING_WINDOW = timedelta(minutes=2)  # a Jev decision without a gate row older than this was never gated
+# Plain-language labels of specs/schemas.py ReasonCode (copied, not imported: the dashboard reads strings only).
+GATE_LABELS = {
+    "PASSED": "all gates passed",
+    "G0_MODE": "trader mode blocks entries", "G0_KILL_SWITCH": "kill switch armed",
+    "G0_REDUCE_ONLY": "reduce-only tier", "G1_SNAPSHOT_INVALID": "snapshot invalid",
+    "G2_NON_JEV_SOURCE": "not a Jev decision", "G3_ESCALATE_LOW_CONFIDENCE": "confidence < 0.60",
+    "G3_ESCALATE_CRISIS": "crisis regime", "G4_FLAT": "direction flat", "G4_SHORT_NOT_ALLOWED": "short not allowed",
+    "G5_CONFIDENCE": "confidence ≤ 0.80", "G6_SETUP_QUALITY": "setup quality < 2", "G7_TOXIC_FLOW": "toxic flow",
+    "G8_RISK_STATE_MODEL": "model risk state not safe", "G8_RISK_STATE_CODE": "code risk state not safe",
+    "G9_POSITION_OPEN": "position already open", "G9_COOLDOWN": "cooldown after losses",
+    "G9_MAX_ENTRIES": "max entries reached", "G10_DAILY_LOSS": "daily loss limit", "G10_DRAWDOWN": "drawdown limit",
+    "G11_NOT_CALIBRATED": "p_cal not calibrated", "G11_NO_EDGE": "no edge after costs",
+    "G12_SIZE_BELOW_MIN": "size below minimum", "G12_LIQUIDATION_BUFFER": "liquidation buffer",
+    "G13_SPREAD": "spread too wide", "G13_DEPTH": "book too thin",
+}
+EXIT_LABELS = {"tp": "take-profit", "stop": "stop-loss", "exit": "exit order"}
 
 
 # ----------------------------------------------------------------------------- configuration
@@ -321,8 +339,11 @@ class DashboardReader:
                                "equity_curve": self._equity_curve(trades_all, acct, now)}
         if db is None:
             out.update({"mode": None, "regime": None, "trader_heartbeat": None, "brier": None,
-                        "reflex": None, "escalations": [], "trades": [], "positions": []})
+                        "reflex": None, "escalations": [], "trades": [], "positions": [],
+                        "activity": [], "pipeline": None})
             return out
+        out["activity"], out["pipeline"] = sec(errors, "activity", lambda: self._activity(db, now, trades_all),
+                                               ([], None))
         out["mode"] = sec(errors, "mode", lambda: self._mode(db), None)
         out["regime"] = sec(errors, "regime", lambda: self._regime(db), None)
         out["trader_heartbeat"] = sec(errors, "heartbeat", lambda: self._trader_heartbeat(db, state, now), None)
@@ -517,9 +538,137 @@ class DashboardReader:
                 "fees": _r(t["fees"], 4), "slippage_est": _r(t["slippage"], 4),
                 "gross_pnl": _r(t["gross_pnl"], 4), "net_pnl": _r(t["net_pnl"], 4),
                 "r_multiple": _r(t["net_pnl"] / risk, 3) if risk > 0 else None,
-                "setup_quality": sq, "confidence": _r(conf, 3),
+                "setup_quality": sq, "confidence": _r(conf, 3), "decision_id": did,
             })
         return rows
+
+    def _activity(self, db: sqlite3.Connection, now: datetime,
+                  trades: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """The last 24 h as one newest-first feed in which every row says why: SKIP (stagnant bars, one row per run
+        of consecutive non-wake bars), FILTERED / ESCALATE (gate code + detail), ENTER (size as a fraction of the
+        equity realised before the fill), HOLD (fallback decision: fail-closed, never counted as filtered), PENDING /
+        UNGATED (a Jev decision with no gate row: in flight, or the risk engine raised), EXIT (net P&L) and MODE."""
+        since = _iso(now - TELEMETRY_WINDOW)
+        events: list[dict[str, Any]] = []
+        sym_state: dict[str, dict[str, Any]] = {}
+
+        def ev(ts: str, kind: str, symbol: str | None, reason: str, outcome: str, **extra: Any) -> None:
+            events.append({"ts": ts, "kind": kind, "symbol": symbol, "reason": reason, "outcome": outcome, **extra})
+
+        # --- wake filter: runs of consecutive stagnant bars per symbol collapse into one SKIP row
+        wake_checks = wakes = 0
+        runs: dict[str, list[Any]] = {}
+
+        def flush(sym: str) -> None:
+            run = runs.pop(sym, None)
+            if run:
+                ev(run[1], "SKIP", sym, "stagnant · no wake trigger", "no call", n=run[2], since=run[0])
+
+        for sym, ts, wake, trig in db.execute("SELECT symbol, as_of_ts, wake, triggers_json FROM wake_decisions "
+                                              "WHERE as_of_ts >= ? ORDER BY symbol, as_of_ts", (since,)):
+            wake_checks += 1
+            st = sym_state.setdefault(sym, {"symbol": sym})
+            st.update(wake_ts=ts, wake=bool(wake), triggers=[str(t) for t in json.loads(trig or "[]")][:6])
+            if wake:
+                wakes += 1
+                flush(sym)
+            else:
+                run = runs.setdefault(sym, [ts, ts, 0])
+                run[1], run[2] = ts, run[2] + 1
+        for sym in list(runs):
+            flush(sym)
+
+        # --- entry sizes: entry notional over the equity realised before the entry fill
+        entry_fill: dict[str, tuple[float, str]] = {}
+        for did, notional, ts in db.execute(
+                "SELECT o.decision_id, SUM(json_extract(f.json, '$.qty') * json_extract(f.json, '$.price')), "
+                "MIN(f.ts) FROM fills f JOIN orders o ON o.client_order_id = f.client_order_id "
+                "WHERE o.leg = 'entry' AND f.ts >= ? AND f.ts > ? GROUP BY o.decision_id",
+                (since, self._account_epoch(db) or "")):
+            if did and notional is not None:
+                entry_fill[did] = (float(notional), ts)
+
+        def equity_at(ts: str) -> float:
+            t = _parse_ts(ts)
+            return self.cfg.starting_equity + sum(x["net_pnl"] for x in trades
+                                                  if t and (_parse_ts(x["exit_ts"]) or t) < t)
+
+        # --- reflex decisions joined to their gate result
+        decisions = fallbacks = passed = filtered = escalated = entries = 0
+        filters: dict[str, int] = {}
+        last_size: float | None = None
+        for (did, sym, ts, source, direction, conf, regime, abstain, setup, fb_reason, g_pass, code,
+             detail) in db.execute(
+                "SELECT d.decision_id, d.symbol, d.as_of_ts, d.source, d.direction, d.confidence, d.regime, "
+                "d.abstain_reason, json_extract(d.json, '$.setup_quality'), json_extract(d.json, '$.fallback_reason'),"
+                " g.passed, g.reason_code, json_extract(g.json, '$.detail') FROM decisions d "
+                "LEFT JOIN gate_results g ON g.decision_id = d.decision_id WHERE d.as_of_ts >= ? ORDER BY d.as_of_ts",
+                (since,)):
+            decisions += 1
+            if source == "fallback":
+                fallbacks += 1
+                ctx = f"fallback: {fb_reason or 'unknown'} · hold"
+            elif abstain:
+                ctx = f"abstained: {abstain} · {regime}"
+            else:
+                ctx = f"{direction} · conf {float(conf):.2f} · {regime} · setup {setup}"
+            sym_state.setdefault(sym, {"symbol": sym}).update(
+                decision_ts=ts, source=source, direction=direction, confidence=_r(conf, 3), regime=regime)
+            label = GATE_LABELS.get(code or "", code or "")
+            why = label + (f" · {str(detail)[:140]}" if detail else "")
+            if source == "fallback":                    # fail-closed HOLD; its G2 gate row is not a filter verdict
+                ev(ts, "HOLD", sym, ctx, "no order", ctx=ctx, decision_id=did)
+            elif g_pass is None:                        # not gated (yet): in flight, or the risk engine raised
+                recent = (now - (_parse_ts(ts) or now)) < PENDING_WINDOW
+                ev(ts, "PENDING" if recent else "UNGATED", sym,
+                   "awaiting risk gates" if recent else "no gate result · see mode / escalations",
+                   "no order", ctx=ctx, decision_id=did)
+            elif g_pass:
+                passed += 1
+                fill = entry_fill.get(did)
+                size = _r(fill[0] / equity_at(fill[1]), 4) if fill else None
+                if fill:
+                    entries += 1
+                    last_size = size
+                ev(fill[1] if fill else ts, "ENTER", sym, why, "entered" if fill else "no fill", value=size,
+                   ctx=ctx, decision_id=did)
+            elif str(code).startswith("G3_"):
+                escalated += 1
+                ev(ts, "ESCALATE", sym, why, "escalated", ctx=ctx, decision_id=did)
+            else:
+                filtered += 1
+                filters[code] = filters.get(code, 0) + 1
+                ev(ts, "FILTERED", sym, why, "not traded", ctx=ctx, decision_id=did)
+
+        # --- exits (closed round trips) and mode changes
+        exits = 0
+        for t in trades:
+            if (t.get("exit_ts") or "") >= since:
+                exits += 1
+                ev(t["exit_ts"], "EXIT", t["symbol"],
+                   f"{EXIT_LABELS.get(t.get('exit_leg') or '', t.get('exit_leg') or 'exit')} · {t['side']} "
+                   f"{t['entry_px']:.6g} → {t['exit_px']:.6g}", "closed", value=_r(t["net_pnl"]),
+                   decision_id=t.get("decision_id"))
+        modes = 0
+        for ts, frm, to, reason in db.execute("SELECT ts, from_mode, to_mode, reason FROM mode_transitions "
+                                              "WHERE ts >= ? ORDER BY id", (since,)):
+            modes += 1
+            ev(ts, "MODE", None, f"{frm} → {to} · {str(reason)[:120]}", to)
+
+        def key(e: dict[str, Any]) -> tuple[float, str]:
+            t = _parse_ts(e["ts"])
+            return (-(t.timestamp() if t else 0.0), e["symbol"] or "")
+        events.sort(key=key)
+        top = sorted(filters.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+        pipeline = {
+            "window_h": int(TELEMETRY_WINDOW.total_seconds() // 3600),
+            "wake_checks": wake_checks, "wakes": wakes, "decisions": decisions, "fallbacks": fallbacks,
+            "passed": passed, "filtered": filtered, "escalated": escalated, "entries": entries, "exits": exits,
+            "logged": wake_checks + decisions + exits + modes, "last_size": last_size,
+            "top_filters": [{"code": c, "label": GATE_LABELS.get(c, c), "n": n} for c, n in top],
+            "symbols": [sym_state[k] for k in sorted(sym_state)],
+        }
+        return events[:ACTIVITY_LIMIT], pipeline
 
     def _positions(self, state: dict[str, Any] | None) -> list[dict[str, Any]]:
         if not state:

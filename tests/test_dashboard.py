@@ -397,11 +397,150 @@ def test_payload_stays_under_50_kb_with_a_long_history(root: Path) -> None:
         fill(j, 2 * i + 1, f"e{i}", "BTC", "buy", 0.01, 50_000.0, t)
         fill(j, 2 * i + 2, f"s{i}", "BTC", "sell", 0.01, 50_000.0 + (100 if i % 2 else -100), t + timedelta(minutes=1))
         t += timedelta(minutes=30)
+    for i in range(288):                                            # a busy last day: every bar woke Jev and failed
+        ts = NOW - timedelta(minutes=5 * (i + 1))
+        did = uuid4()
+        j.record_wake("BTC", ts, True, ["vol", "flow", "breakout"])
+        j.write(make_decision(decision_id=did, symbol="BTC", as_of_ts=ts, decision_ts=ts))
+        gate(j, did, "G8_RISK_STATE_CODE", "spread 14.2 bp > 10 bp and realised vol in the top decile " * 2)
     j.close_sync()
     s = make_reader(root).snapshot()
+    assert len(s["activity"]) == 60 and s["pipeline"]["filtered"] == 288
     assert s["stats"]["trades"] == 600 and len(s["trades"]) == 50
     assert len(s["equity_curve"]) <= 240
     assert len(json.dumps(s, separators=(",", ":")).encode()) < 50_000
+
+
+# ----------------------------------------------------------------------------- activity feed ("every trade gets a reason")
+def gate(j, did, code: str, detail: str = "") -> None:
+    from specs.schemas import GateResult, ReasonCode
+
+    rc = ReasonCode(code)
+    j.write(GateResult(decision_id=did, passed=rc is ReasonCode.PASSED, reason=rc, detail=detail,
+                       escalate=code.startswith("G3_")))
+
+
+@pytest.fixture
+def night(root: Path) -> dict[str, Any]:
+    """One hour of trader activity, every kind of event the feed explains (times relative to NOW = 12:00)."""
+    j = open_journal(root)
+    m = lambda k: NOW - timedelta(minutes=k)                         # noqa: E731
+    j.write(ModeTransition(ts=m(70), from_mode=Mode.PREFLIGHT, to_mode=Mode.PAPER_RUNNING, reason="preflight ok"))
+    for k in (65, 60, 55):                                          # three stagnant BTC bars → one SKIP ×3 row
+        j.record_wake("BTC", m(k), False, [])
+    j.record_wake("ETH", m(55), False, [])                          # an ETH skip run of its own
+    j.record_wake("BTC", m(50), True, ["vol"])
+    d_low = uuid4()
+    j.write(make_decision(decision_id=d_low, symbol="BTC", as_of_ts=m(50), decision_ts=m(50)))
+    gate(j, d_low, "G5_CONFIDENCE", "0.74 <= 0.80")
+    j.record_wake("ETH", m(45), True, ["flow"])
+    d_cri = uuid4()
+    j.write(make_decision(decision_id=d_cri, symbol="ETH", as_of_ts=m(45), decision_ts=m(45)))
+    gate(j, d_cri, "G3_ESCALATE_CRISIS", "regime crisis")
+    j.record_wake("BTC", m(30), True, ["vol", "breakout"])
+    d_in = uuid4()
+    j.write(make_decision(decision_id=d_in, symbol="BTC", as_of_ts=m(30), decision_ts=m(30), setup_quality=3))
+    gate(j, d_in, "PASSED")
+    order(j, "e1", d_in, "BTC", "entry", "buy", 0.05)
+    order(j, "s1", d_in, "BTC", "stop", "sell", 0.05, trigger=49_000.0)
+    fill(j, 1, "e1", "BTC", "buy", 0.05, 50_000.0, m(30) + timedelta(seconds=2))
+    fill(j, 2, "s1", "BTC", "sell", 0.05, 49_000.0, m(10))
+    d_fb = uuid4()                                                  # the trader gates fallbacks too: G2 rejects them
+    j.write(make_fallback(decision_id=d_fb, symbol="ETH", as_of_ts=m(20), decision_ts=m(20)))
+    gate(j, d_fb, "G2_NON_JEV_SOURCE", "fallback")
+    j.record_wake("BTC", NOW - timedelta(hours=30), False, [])     # outside the 24 h window
+    j.close_sync()
+    return {"root": root, "d_in": d_in}
+
+
+def test_activity_feed_gives_every_event_a_reason(night: dict[str, Any]) -> None:
+    s = make_reader(night["root"]).snapshot()
+    assert s["errors"] == []
+    ev = s["activity"]
+    assert [(e["kind"], e["symbol"]) for e in ev] == [
+        ("EXIT", "BTC"), ("HOLD", "ETH"), ("ENTER", "BTC"), ("ESCALATE", "ETH"), ("FILTERED", "BTC"),
+        ("SKIP", "BTC"), ("SKIP", "ETH"), ("MODE", None)]                       # newest first
+    ex, hold, enter, esc, filt, skip_btc, skip_eth, mode = ev
+    assert ex["value"] == pytest.approx(-50.0 - 0.05 * 50_000 * 0.008 - 0.05 * 49_000 * 0.008)
+    assert "stop-loss" in ex["reason"]
+    assert "fallback" in hold["reason"] and "timeout" in hold["reason"] and hold["outcome"] == "no order"
+    assert enter["value"] == pytest.approx(0.25)                    # 0.05 × 50 000 of 10 000 equity
+    assert enter["decision_id"] == str(night["d_in"]) and "setup 3" in enter["ctx"]
+    assert "crisis" in esc["reason"] and esc["outcome"] == "escalated"
+    assert filt["reason"] == "confidence ≤ 0.80 · 0.74 <= 0.80" and filt["outcome"] == "not traded"
+    assert "long" in filt["ctx"] and "trending" in filt["ctx"]
+    assert (skip_btc["n"], skip_eth["n"]) == (3, 1) and "stagnant" in skip_btc["reason"]
+    assert skip_btc["ts"] == (NOW - timedelta(minutes=55)).isoformat()   # a run is stamped at its last bar
+    assert skip_btc["since"] == (NOW - timedelta(minutes=65)).isoformat()
+    assert "PAPER_RUNNING" in mode["reason"]
+    for e in ev:
+        assert set(e) >= {"ts", "kind", "symbol", "reason", "outcome"}
+
+    p = s["pipeline"]
+    assert (p["wake_checks"], p["wakes"], p["decisions"], p["fallbacks"]) == (7, 3, 4, 1)
+    assert (p["passed"], p["filtered"], p["escalated"], p["entries"], p["exits"]) == (1, 1, 1, 1, 1)
+    assert p["top_filters"] == [{"code": "G5_CONFIDENCE", "label": "confidence ≤ 0.80", "n": 1}]
+    assert p["last_size"] == pytest.approx(0.25)
+    btc = next(x for x in p["symbols"] if x["symbol"] == "BTC")
+    assert btc["triggers"] == ["vol", "breakout"] and btc["wake"] is True and btc["direction"] == "long"
+    eth = next(x for x in p["symbols"] if x["symbol"] == "ETH")
+    assert eth["source"] == "fallback" and eth["regime"] == "crisis"
+    assert p["logged"] == 7 + 4 + 1 + 1                             # wake checks + decisions + exits + modes
+
+
+def test_jev_decision_without_a_gate_row_is_pending_then_ungated_not_hold(root: Path) -> None:
+    """A risk-engine exception sends the trader to HALTED without a GateResult: never dress that up as a HOLD."""
+    j = open_journal(root)
+    for k, sym in ((1, "BTC"), (30, "ETH")):
+        t = NOW - timedelta(minutes=k)
+        j.write(make_decision(decision_id=uuid4(), symbol=sym, as_of_ts=t, decision_ts=t))
+    j.close_sync()
+    s = make_reader(root).snapshot()
+    assert [(e["kind"], e["symbol"]) for e in s["activity"]] == [("PENDING", "BTC"), ("UNGATED", "ETH")]
+    assert "no gate result" in s["activity"][1]["reason"]
+    p = s["pipeline"]
+    assert (p["passed"], p["filtered"], p["escalated"], p["fallbacks"]) == (0, 0, 0, 0)
+
+
+def test_entry_sizes_ignore_fills_before_an_operator_reset(root: Path) -> None:
+    j = open_journal(root)
+    t = NOW - timedelta(hours=3)
+    did = uuid4()
+    j.write(make_decision(decision_id=did, symbol="BTC", as_of_ts=t, decision_ts=t))
+    gate(j, did, "PASSED")
+    order(j, "e", did, "BTC", "entry", "buy", 0.05)
+    fill(j, 1, "e", "BTC", "buy", 0.05, 50_000.0, t)
+    save_state(j, cash=START, hwm=START)
+    assert j.reset_state(NOW - timedelta(hours=1))                 # the fill belongs to the previous paper account
+    j.close_sync()
+    s = make_reader(root).snapshot()
+    enter = next(e for e in s["activity"] if e["kind"] == "ENTER")
+    assert enter["outcome"] == "no fill" and enter["value"] is None
+    assert s["pipeline"]["entries"] == 0 and s["pipeline"]["last_size"] is None
+
+
+def test_activity_feed_is_capped_and_skip_runs_break_on_a_wake(root: Path) -> None:
+    j = open_journal(root)
+    for i in range(200):                                            # alternate skip / wake: 100 separate runs
+        j.record_wake("BTC", NOW - timedelta(minutes=5 * (i + 1)), bool(i % 2), ["vol"] if i % 2 else [])
+    j.close_sync()
+    s = make_reader(root).snapshot()
+    assert len(s["activity"]) == 60 and all(e["kind"] == "SKIP" and e["n"] == 1 for e in s["activity"])
+    assert s["pipeline"]["wake_checks"] == 200 and s["pipeline"]["wakes"] == 100
+
+
+def test_activity_feed_degrades_alone(root: Path) -> None:
+    s = make_reader(root).snapshot()
+    assert s["activity"] == [] and s["pipeline"] is None
+    (root / "data").mkdir()
+    db = sqlite3.connect(root / "data" / "journal.sqlite3")
+    db.execute("CREATE TABLE fills (fill_id TEXT, client_order_id TEXT, symbol TEXT, ts TEXT, json TEXT)")
+    db.execute("CREATE TABLE orders (client_order_id TEXT, decision_id TEXT, leg TEXT, status TEXT, json TEXT)")
+    db.commit()
+    db.close()
+    s = make_reader(root).snapshot()
+    assert s["activity"] == [] and s["pipeline"] is None
+    assert any(e.startswith("activity") for e in s["errors"])
 
 
 # ----------------------------------------------------------------------------- read-only guarantees
@@ -484,6 +623,7 @@ def test_index_is_served_and_the_api_is_get_only(client) -> None:
     r = client.get("/")
     assert r.status_code == 200 and "visibilityState" in r.text
     assert client.post("/api/dashboard").status_code == 405
+    assert client.get("/favicon.ico").status_code == 204
     assert client.get("/docs").status_code == 404 and client.get("/openapi.json").status_code == 404
 
 
@@ -526,7 +666,8 @@ def test_static_page_is_self_contained_and_polls_only_when_visible() -> None:
     assert 'document.visibilityState === "visible"' in html and "visibilitychange" in html
     assert "POLL_MS = 5000" in html and "/api/dashboard" in html
     assert "innerHTML" not in html                                  # journal strings are rendered as text only
-    assert len(html.encode()) < 40_000
+    assert len(html.encode()) < 64_000                              # one unminified file: terminal layout + agent rail
+    assert "prefers-reduced-motion" in html                         # motion is optional, never required to read it
 
 
 def test_systemd_unit_caps_resources_and_stays_read_only() -> None:
