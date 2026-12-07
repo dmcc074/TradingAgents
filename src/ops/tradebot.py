@@ -8,23 +8,32 @@ cursor file, and the trader never waits on it. Exit P&L comes from the dashboard
 (``DashboardReader.closed_trades``), so the phone and the page never disagree. Every message is labelled PAPER or
 LIVE from the trader's own mode record, never from configuration.
 
-Pure core: configuration, cursor, journal reads and rendering. The polling loop and entry point follow (specs/12 T4).
+Delivery is at-least-once: the cursor file moves only after ntfy accepted a message, so a crash between sending
+and saving can repeat one message (its fill id makes the repeat recognisable). While ntfy is down, events wait in
+the journal and the loop backs off 5/10/20/60 s; a backlog larger than TA_TRADES_BURST_MAX becomes one summary.
+
+Exit codes: 0 = unconfigured (no TA_TRADES_TOKEN), 2 = bad configuration, token rejected (HTTP 401/403) or the
+cursor cannot be saved: these need a human, so the unit stops and OnFailure= alerts. A crash exits 1 (restarted).
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
 import re
 import sqlite3
+import sys
+import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping, Union
+from typing import Any, Callable, Mapping, Union
 
-from src.dashboard.reader import DashboardConfig, DashboardReader, load_config
-from src.ops.ntfy import check_url
+from src.common.config import project_root
+from src.dashboard.reader import DashboardConfig, DashboardReader, connect_ro, load_config
+from src.ops.ntfy import SendResult, check_url, publish
 
 DEFAULT_URL = "http://127.0.0.1:8090"
 DEFAULT_STATE_DIR = "/var/lib/tradingagents/ops"
@@ -402,3 +411,148 @@ def render_reanchored(c: Cursor, lbl: str) -> Message:
     return Message(f"{lbl} - journal changed, alerts re-anchored",
                    f"the saved position was ahead of the journal (restored from a backup?)\nwatching from {since}",
                    P_HIGH, "warning")
+
+
+# ---------------------------------------------------------------- the polling loop
+Sender = Callable[..., SendResult]      # same call shape as src.ops.ntfy.publish
+BACKOFF_S = (5, 10, 20, 60)
+
+
+def _log(text: str) -> None:
+    print(f"{LOG}: {text}", flush=True)                # flushed: under systemd stdout is not a tty
+
+
+class _Stop(Exception):
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class Bot:
+    """One poll per ``step()``. Holds the cursor, the failure count and the last journal note (logged once)."""
+
+    def __init__(self, cfg: Config, sender: Sender) -> None:
+        self.cfg = cfg
+        self.sender = sender
+        self.reader = DashboardReader(cfg.dash)
+        self.cursor = Cursor.load(cfg.state_path)
+        self.failures = 0
+        self.note: str | None = None
+
+    def _note(self, note: str | None) -> None:
+        if note != self.note and note is not None:
+            _log(note)
+        self.note = note
+
+    def _send(self, m: Message) -> bool:
+        res = self.sender(self.cfg.topic_url, self.cfg.token, m.title, m.body, m.priority, tags=m.tags,
+                          log_prefix=LOG)
+        if res == "rejected":
+            _log("token rejected by ntfy (HTTP 401/403); stopping")
+            raise _Stop(2)
+        if res != "ok":
+            return False
+        _log(f"sent: {m.title}")
+        return True
+
+    def _commit(self, c: Cursor) -> None:
+        try:
+            c.save(self.cfg.state_path)
+        except OSError as exc:
+            _log(f"cannot save the cursor to {self.cfg.state_path} ({type(exc).__name__}); stopping")
+            raise _Stop(2) from None
+        self.cursor = c
+
+    def step(self) -> float:
+        """Poll once. Returns the seconds to sleep; raises _Stop when a human is needed."""
+        try:
+            db = connect_ro(self.cfg.dash.journal_path)
+        except sqlite3.Error as exc:
+            self._note(f"journal not readable ({type(exc).__name__}); retrying")
+            return self.cfg.poll_s
+        if db is None:
+            self._note("journal not available yet (trader not started?); retrying")
+            return self.cfg.poll_s
+        try:
+            delivered = self._deliver(db)
+        except sqlite3.Error as exc:
+            self._note(f"journal read failed ({type(exc).__name__}); retrying")
+            return self.cfg.poll_s
+        finally:
+            db.close()
+        self._note(None)
+        if delivered:
+            self.failures = 0
+            return self.cfg.poll_s
+        delay = BACKOFF_S[min(self.failures, len(BACKOFF_S) - 1)]
+        self.failures += 1
+        _log(f"send failed; retrying in {delay}s (events wait in the journal)")
+        return delay
+
+    def _deliver(self, db: sqlite3.Connection) -> bool:
+        lbl = label(db)
+        if self.cursor is None:                                  # first start: no history replay (T3)
+            a = anchor(db)
+            if not self._send(render_watching(a, lbl)):
+                return False
+            self._commit(a)
+            return True
+        if moved_backwards(db, self.cursor):
+            a = anchor(db)
+            if not self._send(render_reanchored(a, lbl)):
+                return False
+            self._commit(a)
+            return True
+        batch = pending(db, self.cursor, self.cfg.burst_max)
+        if batch.truncated:
+            msg, a = summarize(db, self.cursor, self.reader, lbl)
+            if not self._send(msg):
+                return False
+            self._commit(a)
+            return True
+        if not batch.fills and not batch.modes:
+            return True
+        ctx = build_context(db, self.reader, batch.fills, lbl)
+        for ev in batch.events():
+            m = render_fill(ev, ctx) if isinstance(ev, FillEvent) else render_mode(ev, lbl)
+            if m is not None and not self._send(m):
+                return False                                     # this event and later ones retry next poll
+            self._commit(self.cursor.advance(ev))
+        return True
+
+
+def run(cfg: Config, *, sender: Sender = publish, sleep: Callable[[float], None] = time.sleep,
+        max_polls: int | None = None) -> int:
+    bot = Bot(cfg, sender)
+    polls = 0
+    while max_polls is None or polls < max_polls:
+        polls += 1
+        try:
+            delay = bot.step()
+        except _Stop as stop:
+            return stop.code
+        sleep(delay)
+    return 0
+
+
+# ---------------------------------------------------------------- entry point
+def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None, *, root: Path | None = None,
+         sender: Sender = publish, sleep: Callable[[float], None] = time.sleep, max_polls: int | None = None) -> int:
+    argparse.ArgumentParser(prog="python -m src.ops.tradebot", description=__doc__,
+                            formatter_class=argparse.RawDescriptionHelpFormatter).parse_args(argv)
+    env = dict(os.environ) if env is None else dict(env)
+    root = Path(root) if root is not None else project_root()
+    try:
+        cfg = Config.from_env(env, root)
+    except ValueError as exc:
+        _log(f"configuration error: {exc}")
+        return 2
+    if cfg is None:
+        _log("not configured (TA_TRADES_TOKEN unset); nothing sent")
+        return 0
+    _log(f"watching {cfg.topic_url} every {cfg.poll_s:g}s (journal {cfg.dash.journal_path})")
+    return run(cfg, sender=sender, sleep=sleep, max_polls=max_polls)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
