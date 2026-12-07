@@ -54,6 +54,9 @@ These need only the system `python3` (stdlib) and read optional settings from `/
 
 ## Phone kill + daily digest (optional; specs/09 W5)
 
+Step-by-step runbook, including the Pixel (Tailscale, ntfy app, KILL/STATUS buttons) and the drill:
+**[PHONE_SETUP.md](PHONE_SETUP.md)**. Summary:
+
 Your phone can **stop** trading (`/kill`) and ask whether the switch is armed (`/status`). Each morning it gets a
 short digest. It can never clear the switch: clearing stays local (step 6 above). The phone talks to a
 self-hosted [ntfy](https://docs.ntfy.sh) server on this machine. ntfy listens on `127.0.0.1` only, and the phone
@@ -112,10 +115,12 @@ Reading `ta-cmd` shows the phone only its own commands, so `rw` gives it no extr
 
 The listener runs on the system `python3` (stdlib only) and works when the venv is broken. It may create a file in
 `/var/lib/tradingagents` and talk to localhost, nothing else (systemd sandbox). The digest is sent right after the
-nightly review (`OnSuccess=`), or at 07:00 UTC if the review failed, at most once per UTC day.
+nightly review (`OnSuccess=`), or at 07:00 UTC if the review failed, at most once per UTC day. If the listener's
+token is rejected (exit 2), ntfy stays unreachable for 10 min (exit 3), or it cannot create the kill file (exit 4),
+the unit **stops** and the failure alert fires. Fix the cause, then `sudo systemctl restart ta-killbot`.
 
 **5. Phone** (Android, ntfy app from Play or F-Droid): add the server `https://<machine>.<tailnet>.ts.net` with
-the `phone` user and its password, subscribe to `ta-ops` and `ta-cmd`, and turn on *instant delivery*. Self-hosted
+the `phone` user and its password, subscribe to `ta-ops`, and turn on *instant delivery*. Send commands with HTTP Shortcuts buttons (PHONE_SETUP.md C3). Self-hosted
 servers do not use Firebase, so instant delivery is a foreground service. Exempt the ntfy app from battery
 optimisation. Tailscale must be connected on the phone for any of this to work. If it is off, SSH + `touch` is
 the fallback.

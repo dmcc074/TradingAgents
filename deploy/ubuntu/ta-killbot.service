@@ -3,8 +3,10 @@ Description=TradingAgents phone kill listener (ntfy /kill creates the kill-switc
 Documentation=file:///opt/tradingagents/specs/09_w5_operator_ops.md
 After=network-online.target ntfy.service
 Wants=network-online.target
-# Never Requires= ntfy or the trader: the listener failing must not touch trading. If ntfy is down for 10 min it
-# exits 3, a rejected token exits 2, a failed trip exits 4: each raises the webhook alert, then it retries in 30 s.
+# Never Requires= ntfy or the trader: the listener failing must not touch trading. Exit 2 = token rejected,
+# 3 = ntfy unreachable or rate limited for 10 min, 4 = kill file could not be created: each STOPS the unit
+# (RestartPreventExitStatus) because systemd skips OnFailure= while it is auto-restarting, and these need a human.
+# Fix the cause, then: sudo systemctl restart ta-killbot. Unexpected crashes still restart after 30 s.
 OnFailure=ta-alert@%n.service
 
 [Service]
@@ -17,6 +19,7 @@ EnvironmentFile=-/etc/tradingagents/ops.env
 ExecStart=/usr/bin/python3 /opt/tradingagents/deploy/ubuntu/ta_killbot.py
 Restart=on-failure
 RestartSec=30
+RestartPreventExitStatus=2 3 4
 
 # ---- sandbox: it can create a file in /var/lib/tradingagents, reach localhost, and nothing else ----
 NoNewPrivileges=true
@@ -25,7 +28,7 @@ ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
 ReadWritePaths=/var/lib/tradingagents
-InaccessiblePaths=/var/lib/tradingagents/data
+InaccessiblePaths=-/var/lib/tradingagents/data
 RestrictAddressFamilies=AF_INET AF_INET6
 IPAddressAllow=localhost
 IPAddressDeny=any

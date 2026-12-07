@@ -452,3 +452,100 @@ def test_runs_under_isolated_system_python() -> None:
                          timeout=30, check=False)
     assert out.returncode == 0, out.stderr
     assert "not configured" in out.stdout
+
+
+# ================================================================ review fixes (Phase 5)
+import http.client  # noqa: E402
+import urllib.error  # noqa: E402
+
+
+class _Resp:
+    def __init__(self, lines: list) -> None:
+        self.lines = list(lines)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a: object) -> None:
+        pass
+
+    def readline(self, n: int = -1) -> bytes:
+        item = self.lines.pop(0) if self.lines else b""
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+def _http_error(code: int, headers: dict | None = None) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("http://127.0.0.1:8090/ta-cmd/json", code, "x", headers or {}, None)
+
+
+def _scripted(*items):
+    calls = list(items)
+
+    def opener(req, timeout):
+        item = calls.pop(0) if calls else _http_error(401)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+    return opener
+
+
+def test_broken_chunked_stream_backs_off_instead_of_crashing(tmp_path: Path) -> None:
+    kb = load()
+    cfg = kb.Config.from_env(env(tmp_path))
+    sleeps: list[float] = []
+    opener = _scripted(_Resp([http.client.IncompleteRead(b"")]), http.client.RemoteDisconnected("gone"))
+    assert kb.run(cfg, opener=opener, sleep=sleeps.append) == 2
+    assert sleeps == [2, 4]
+
+
+def test_publish_survives_http_protocol_errors(tmp_path: Path) -> None:
+    kb = load()
+    cfg = kb.Config.from_env(env(tmp_path))
+    assert kb.publish(cfg, _scripted(http.client.BadStatusLine("x")), "t", "b", "3", "x") is False
+
+
+def test_state_save_failure_keeps_streaming_without_repeats(tmp_path: Path, ntfy, monkeypatch: pytest.MonkeyPatch,
+                                                            capsys: pytest.CaptureFixture[str]) -> None:
+    kb = load()
+
+    def boom(self, path):
+        raise PermissionError(13, "denied")
+    monkeypatch.setattr(kb.State, "save", boom)
+    fake = ntfy([[cmd("/status", "m1"), cmd("/status", "m2")], [cmd("/status", "m1"), cmd("/status", "m2")]])
+    run(kb, tmp_path, fake)
+    assert len(fake.posts) == 2                                          # replayed m1/m2 are not answered again
+    out = capsys.readouterr().out
+    assert "state file not saved (PermissionError)" in out and "unreachable" not in out
+
+
+def test_trip_reports_tripped_when_only_the_reason_write_fails(tmp_path: Path, ntfy,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    kb = load()
+
+    def full(fd, data):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(kb, "_write_all", full)
+    created, first = kb.trip(tmp_path / "KILL_SWITCH", "x", NOW)
+    assert created and (tmp_path / "KILL_SWITCH").exists()            # the trader halts on existence alone
+    assert first == f"{NOW.isoformat()} phone-kill: (reason not written: OSError)"
+    (tmp_path / "KILL_SWITCH").unlink()
+    fake = ntfy([[cmd("/kill y", "m1")]])
+    run(kb, tmp_path, fake)
+    [post] = fake.posts
+    assert post["title"] == "KILL SWITCH TRIPPED" and "reason not written" in post["body"]
+
+
+def test_constant_rate_limiting_counts_as_down(tmp_path: Path) -> None:
+    kb = load()
+    t = [time.time()]
+    sleeps: list[float] = []
+
+    def sleep(s: float) -> None:
+        sleeps.append(s)
+        t[0] += s
+    opener = _scripted(*[_http_error(429, {"Retry-After": "60"})] * 50)
+    cfg = kb.Config.from_env(env(tmp_path))
+    assert kb.run(cfg, opener=opener, clock=lambda: t[0], sleep=sleep) == 3
+    assert sum(sleeps) <= 600 + 60

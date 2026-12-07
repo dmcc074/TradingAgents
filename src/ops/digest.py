@@ -15,6 +15,7 @@ printed. --dry-run prints the digest and sends nothing.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sqlite3
@@ -151,17 +152,23 @@ def _account(s: dict[str, Any]) -> list[str]:
 def _trading(s: dict[str, Any], now: datetime) -> list[str]:
     if not s.get("journal_present"):
         return ["n/a (no journal)"]
+    if any(str(e).startswith(("trades:", "trade_details:")) for e in s.get("errors") or []):
+        return ["n/a (trade details unavailable)"]
     since = now - TELEMETRY_WINDOW
     recent = [t for t in s.get("trades") or [] if (ts := _parse_ts(t.get("exit_ts"))) is not None and ts >= since]
+    # The snapshot keeps the newest 50 round trips (max 12 entries a day keeps 24 h well inside that). If the
+    # pipeline counted more exits than rows, say so instead of under-reporting.
+    exits = (s.get("pipeline") or {}).get("exits") or 0
+    partial = f" (partial: {len(recent)} of {exits} closed in 24 h)" if exits > len(recent) else ""
     if not recent:
-        return ["no closed trades"]
+        return ["no closed trades" + partial]
     wins = sum(1 for t in recent if (t["net_pnl"] or 0.0) > 0)
     net = sum(t["net_pnl"] or 0.0 for t in recent)
     fees = sum(t["fees"] or 0.0 for t in recent)
     slip = sum(t["slippage_est"] or 0.0 for t in recent)
     n = len(recent)
     return [f"{n} trade{'s' if n != 1 else ''} · {wins}W/{n - wins}L · net {_money(net)} · fees {_money(fees)} "
-            f"· slippage est {_money(slip)}"]
+            f"· slippage est {_money(slip)}{partial}"]
 
 
 def _pipeline(s: dict[str, Any], *, detail: bool) -> list[str]:
@@ -264,7 +271,7 @@ def send(url: str, token: str, title: str, text: str, priority: str) -> bool:
     except urllib.error.HTTPError as exc:
         exc.close()
         print(f"ta-digest: send failed: HTTP {exc.code}")
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         print(f"ta-digest: send failed: {type(exc).__name__}")
     return False
 

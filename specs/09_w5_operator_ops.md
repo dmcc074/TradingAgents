@@ -125,7 +125,10 @@ All other access is denied (`auth-default-access: deny-all`). No admin user is n
 - K4. Errors:
   - HTTP 401/403 (bad or revoked token) → exit 2.
   - ntfy unreachable for more than 10 min → exit 3.
-  - Both make systemd `OnFailure=` send the existing webhook alert (D4). The unit then restarts after 30 s.
+  - The kill file cannot be created → exit 4 (with an urgent "KILL FAILED" message if ntfy is reachable).
+  - Exits 2/3/4 **stop** the unit (`RestartPreventExitStatus=2 3 4`), so systemd `OnFailure=` sends the existing
+    webhook alert (D4); systemd skips `OnFailure=` while it is auto-restarting a unit (Phase 5 review). The
+    operator fixes the cause and restarts it. Unexpected crashes still restart after 30 s.
   - HTTP 429 honours `Retry-After`.
 - K5. If publishing the confirmation fails, the trip still stands. The failure is logged; the file is the source
   of truth.

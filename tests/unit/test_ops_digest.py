@@ -190,3 +190,31 @@ def test_ops_import_boundary() -> None:
         if "ops" in path.relative_to(ROOT / "src").parts[:1]:
             continue
         assert "src.ops" not in path.read_text(encoding="utf-8"), path
+
+
+# ---------------------------------------------------------------- review fixes (Phase 5)
+def test_trading_is_na_when_trade_details_failed(night: dict[str, Any]) -> None:
+    d = dg()
+    inputs = d.collect(make_reader(night["root"]), candidates_dir=night["root"] / "candidates")
+    inputs.snapshot["trades"] = []
+    inputs.snapshot["errors"] = ["trade_details: OperationalError: boom"]
+    text = d.render(inputs)
+    assert "\nTRADING (24 h)\nn/a (trade details unavailable)\n" in text and "no closed trades" not in text
+
+
+def test_trading_flags_a_partial_trade_list(night: dict[str, Any]) -> None:
+    d = dg()
+    inputs = d.collect(make_reader(night["root"]), candidates_dir=night["root"] / "candidates")
+    inputs.snapshot["pipeline"]["exits"] = 3                     # more exits than rows: the 50-row cap was hit
+    assert "(partial: 1 of 3 closed in 24 h)" in d.render(inputs)
+
+
+def test_send_survives_http_protocol_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+
+    d = dg()
+
+    def bad(req, timeout):
+        raise http.client.BadStatusLine("x")                    # an HTTPException that is not an OSError
+    monkeypatch.setattr(d._OPENER, "open", bad)
+    assert d.send("http://127.0.0.1:8090/ta-ops", TOKEN, "t", "b", "3") is False

@@ -171,11 +171,13 @@ def test_killbot_unit_sandbox() -> None:
     u = _unit("ta-killbot.service")
     assert u["ExecStart"] == ["/usr/bin/python3 /opt/tradingagents/deploy/ubuntu/ta_killbot.py"]
     assert u["User"] == ["ta"] and u["Restart"] == ["on-failure"] and u["RestartSec"] == ["30"]
+    # systemd skips OnFailure= while it auto-restarts a unit: 2/3/4 must stop it so the alert fires
+    assert u["RestartPreventExitStatus"] == ["2 3 4"]
     assert u["OnFailure"] == ["ta-alert@%n.service"]
     assert u["EnvironmentFile"] == ["-/etc/tradingagents/ops.env"]           # never trader.env (Jev API key)
     for key, value in (("ProtectSystem", "strict"), ("ProtectHome", "true"), ("PrivateTmp", "true"),
                        ("NoNewPrivileges", "true"), ("ReadWritePaths", "/var/lib/tradingagents"),
-                       ("InaccessiblePaths", "/var/lib/tradingagents/data"),
+                       ("InaccessiblePaths", "-/var/lib/tradingagents/data"),
                        ("RestrictAddressFamilies", "AF_INET AF_INET6"), ("IPAddressAllow", "localhost"),
                        ("IPAddressDeny", "any")):
         assert u.get(key) == [value], key
@@ -191,7 +193,8 @@ def test_digest_unit_and_timer() -> None:
     assert "TA_DATA_DIR=/var/lib/tradingagents/data" in u["Environment"]
     assert u["EnvironmentFile"] == ["-/etc/tradingagents/ops.env"]
     assert u["ReadOnlyPaths"] == ["/var/lib/tradingagents"]
-    assert u["ReadWritePaths"] == ["/var/lib/tradingagents/ops"]               # only its once-a-day marker
+    # only its once-a-day marker; "-" so a missing dir (W5 not set up) cannot fail the unit before the opt-in check
+    assert u["ReadWritePaths"] == ["-/var/lib/tradingagents/ops"]
     assert u["ProtectSystem"] == ["strict"] and u["IPAddressAllow"] == ["localhost"] and u["IPAddressDeny"] == ["any"]
     assert u["OnFailure"] == ["ta-alert@%n.service"]
     t = _unit("ta-digest.timer")
@@ -261,9 +264,12 @@ def test_readme_documents_w5_and_never_enables_funnel() -> None:
     readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
     assert "## Phone kill + daily digest" in readme
     assert "tailscale serve --bg http://127.0.0.1:8090" in readme
-    for line in readme.splitlines():
+    runbook = (DEPLOY / "PHONE_SETUP.md").read_text(encoding="utf-8")
+    for line in (readme + "\n" + runbook).splitlines():
         if "tailscale funnel" in line.lower():
             assert "never" in line.lower(), line
+    assert "PHONE_SETUP.md" in readme
+    assert "55BA 774A 6F5E E674 31E4 B6B7 CFDB 962D 4F1E C4AF" in runbook
     assert "55BA 774A 6F5E E674 31E4 B6B7 CFDB 962D 4F1E C4AF" in readme          # ntfy apt key fingerprint
     for perm in ("ntfy access phone ta-cmd rw", "ntfy access phone ta-ops ro",
                  "ntfy access ta-killbot ta-cmd ro", "ntfy access ta-killbot ta-ops wo",

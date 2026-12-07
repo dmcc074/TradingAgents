@@ -19,6 +19,7 @@ TA_KILLBOT_TOKEN (I8). The token is never printed or logged (I6).
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
@@ -192,11 +193,22 @@ def trip(path: Path, reason: str, now: datetime) -> tuple[bool, str]:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     except FileExistsError:
         return False, read_first_line(path)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(first + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+    # From here the switch IS tripped: the trader checks only that the file exists. A failed reason write (disk
+    # full) must not be reported as a failed kill.
+    try:
+        _write_all(fd, (first + "\n").encode("utf-8"))
+        os.fsync(fd)
+    except OSError as exc:
+        log(f"kill file created but its reason was not written ({type(exc).__name__})")
+        return True, f"{now.isoformat()} phone-kill: (reason not written: {type(exc).__name__})"
+    finally:
+        os.close(fd)
     return True, first
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    while data:
+        data = data[os.write(fd, data):]
 
 
 def read_first_line(path: Path) -> str:
@@ -268,7 +280,7 @@ def publish(cfg: Config, opener: Opener, title: str, body: str, priority: str, t
     except urllib.error.HTTPError as exc:
         exc.close()
         log(f"publish failed: HTTP {exc.code}")
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         log(f"publish failed: {type(exc).__name__}")
     return False
 
@@ -361,9 +373,13 @@ def run(cfg: Config, *, opener: Opener | None = None, clock: Callable[[], float]
                     now = clock()
                     _act(cfg, opener, decide(msg, now, cfg), msg, now, started, state.last_time)
                     state = State(msg.id, msg.time)
-                    state.save(cfg.state_path)
                     seen.append(msg.id)
                     del seen[:-SEEN_MAX]
+                    try:
+                        state.save(cfg.state_path)
+                    except OSError as exc:      # disk full / permissions: keep listening; memory still dedups
+                        log(f"state file not saved ({type(exc).__name__}); a restart may re-read the last "
+                            f"{cfg.max_age_s} s of commands")
             log("stream closed; reconnecting")
             sleep(CLEAN_CLOSE_SLEEP_S)
             continue
@@ -374,14 +390,16 @@ def run(cfg: Config, *, opener: Opener | None = None, clock: Callable[[], float]
             if exc.code in (401, 403):
                 log(f"ntfy rejected the token (HTTP {exc.code}); exiting")
                 return 2
-            if exc.code == 429:
-                last_ok = clock()
+            if exc.code == 429:                 # not "healthy": a stream that never opens counts as down
+                if clock() - last_ok > cfg.down_exit_s:
+                    log(f"rate limited for over {cfg.down_exit_s} s; exiting")
+                    return 3
                 delay = _retry_after(exc.headers)
                 log(f"rate limited; retrying in {delay:g} s")
                 sleep(delay)
                 continue
             log(f"ntfy error: HTTP {exc.code}")
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             log(f"ntfy unreachable ({type(exc).__name__})")
         if clock() - last_ok > cfg.down_exit_s:
             log(f"ntfy unreachable for over {cfg.down_exit_s} s; exiting")
