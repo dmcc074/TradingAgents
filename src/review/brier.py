@@ -58,3 +58,12 @@ def reliability_bins(p: Sequence[float], y: Sequence[int], n_bins: int = 10) -> 
                                   sum(x for x, _ in b) / len(b) if b else None,
                                   sum(v for _, v in b) / len(b) if b else None))
     return out
+
+
+def ece(p: Sequence[float], y: Sequence[int], n_bins: int = 10) -> float:
+    """Expected calibration error: Σ_b (n_b / N) · |mean_p_b − freq_b| over equal-width probability bins."""
+    _check(p, y)
+    if not p:
+        raise ValueError("empty input")
+    return sum(b.n / len(p) * abs(b.mean_p - b.freq)            # type: ignore[operator]
+               for b in reliability_bins(p, y, n_bins) if b.n)

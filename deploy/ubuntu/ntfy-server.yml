@@ -1,0 +1,22 @@
+# /etc/ntfy/server.yml for the TradingAgents phone kill + daily digest (specs/09 W5). Private by construction:
+#   - ntfy listens on loopback only; the phone reaches it through `tailscale serve` (tailnet-only HTTPS).
+#     Never expose it with `tailscale funnel`, a port forward or a public reverse proxy.
+#   - deny-all: every user gets explicit per-topic rights (see deploy/ubuntu/README.md, "Phone kill + daily digest").
+# Edit base-url to your machine's Tailscale name (`tailscale status` / admin console), then: sudo systemctl restart ntfy
+
+base-url: "https://your-machine.your-tailnet.ts.net"
+listen-http: "127.0.0.1:8090"
+behind-proxy: true
+
+# Cache to disk so a restart does not lose a /kill that arrived while the listener was reconnecting.
+cache-file: "/var/cache/ntfy/cache.db"
+cache-duration: "12h"
+
+auth-file: "/var/lib/ntfy/user.db"
+auth-default-access: "deny-all"
+
+# The Android app times out a silent connection after 77 s; keepalives must come sooner.
+keepalive-interval: "45s"
+
+# Our own loopback clients (listener, digest) must never be rate limited out of a kill confirmation.
+visitor-request-limit-exempt-hosts: "127.0.0.1"

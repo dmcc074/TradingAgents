@@ -1,0 +1,29 @@
+[Unit]
+Description=TradingAgents daily digest to the operator's phone (ntfy topic ta-ops)
+Documentation=file:///opt/tradingagents/specs/09_w5_operator_ops.md
+# Started by ta-nightly's OnSuccess= and by ta-digest.timer (07:00 UTC fallback); a marker keeps it to once a day.
+OnFailure=ta-alert@%n.service
+
+[Service]
+Type=oneshot
+User=ta
+WorkingDirectory=/opt/tradingagents
+# Same paths as the dashboard: the digest reads the journal through the dashboard's read-only reader.
+Environment=TA_DATA_DIR=/var/lib/tradingagents/data
+Environment=KILL_SWITCH_PATH=/var/lib/tradingagents/KILL_SWITCH
+Environment=PYTHONDONTWRITEBYTECODE=1
+# TA_DIGEST_TOKEN, TA_NTFY_URL, TA_OPS_STATE_DIR. No token = nothing is sent (exit 0).
+EnvironmentFile=-/etc/tradingagents/ops.env
+ExecStart=/opt/tradingagents/.venv/bin/python -m src.ops.digest
+TimeoutStartSec=120
+Nice=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/var/lib/tradingagents
+# "-": if W5 is not set up the dir may be missing; the unit must still start and exit 0 (no token = opt-out).
+ReadWritePaths=-/var/lib/tradingagents/ops
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressAllow=localhost
+IPAddressDeny=any

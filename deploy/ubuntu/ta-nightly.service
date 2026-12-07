@@ -1,5 +1,7 @@
 [Unit]
 Description=TradingAgents nightly post-mortem (writes only candidates/ and reports/)
+# On success, send the daily digest (ta-digest.timer at 07:00 UTC is the fallback).
+OnSuccess=ta-digest.service
 OnFailure=ta-alert@%n.service
 
 [Service]
