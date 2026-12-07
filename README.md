@@ -175,6 +175,17 @@ It adds the `jev-cache` arm only when `data/jev_cache.sqlite3` exists (`--cache`
 GO: the verdict is `INSUFFICIENT SAMPLE` until every arm has ≥ 100 trades (`--min-trades`), `NO JEV ARM` without
 a cache, and otherwise `SAMPLE SUFFICIENT: operator go/no-go`.
 
+**W0 structure grid (offline, `specs/05_w0_structure_grid.md`).** Before any signal work, this measures how much
+win-rate lift a signal would need for each bracket shape (stop, TP/stop, horizon) under each cost profile, using
+signal-free entries on checksum-verified Binance spot 5 m history (public data, no secrets):
+```
+uv run --system-certs python -m src.backtest.structure_cli --symbols BTC ETH --from 2023-12 --to 2026-11
+```
+Data goes to `TA_DATA_DIR/history/` (it refuses a path inside the repo). It writes
+`reports/w0_structure_grid_<from>_<to>_<digest>.{md,csv}` create-only and never touches `config/`. Verdicts are
+CANDIDATE / MARGINAL / INFEASIBLE, never GO. `--offline` reuses the cache only; `--stops/--ratios/--horizons` and
+`--stride 1` re-check chosen cells.
+
 **Open strategy decision.** At Kraken Tier 1 UK spot fees, the 1 h-horizon strategy rarely covers its round trip
 (`research/finalists/BTC.md` §4). Choose a longer horizon with wider stops, or a cheaper venue/fee tier, before
 any live-venue work. The Gate 4a edge evaluation needs ≥ 300 resolved samples from the recorder.
@@ -215,7 +226,7 @@ sudo journalctl -u ta-recorder -n 20 --no-pager
 ```
 
 The trader's heartbeat (latest mode transition, wake check, decision or metrics bucket in the journal) is shown in
-the dashboard's *Trader heartbeat* tile (§9.4). `--status` (§3) shows the mode, decisions in the last 24 h and
+the dashboard header (`running · <clock> · hb <age>`; the mascot's eyes close when it goes stale, §9.4). `--status` (§3) shows the mode, decisions in the last 24 h and
 recorder health. A stale heartbeat, or `recorder unhealthy or stale`, is a fault. "Decisions with regime `crisis`
 and no fills" is not.
 
@@ -287,6 +298,15 @@ Host dmccserver
 
 Then run `ssh dmccserver` (or `ssh -N dmccserver` for a tunnel without a shell) and open http://127.0.0.1:18080.
 The dashboard has no authentication. Never expose it beyond loopback; the SSH tunnel is the access path.
+
+Reading the page: the left rail is one card per stage (recorder → wake filter → Jev → risk gates → sizer →
+executor → journal → equity → you), each with the rule it never breaks and its latest action; a card glows when
+that action changes. *Live flow* animates new events through the pipeline. The *Log* and `tail -f` panels list the
+last 24 h newest-last, and every row carries its reason: `SKIP` (stagnant bars, collapsed per run), `FILTERED` /
+`ESCALATE` (gate code + detail), `ENTER` (notional as a share of equity), `HOLD` (fallback), `PENDING` /
+`UNGATED` (a Jev decision with no gate verdict: in flight, or the risk engine failed), `EXIT` (net P&L), `MODE`.
+*Result* scales start vs now against the 15 % hard-halt level. Positions, all trades and Jev telemetry are under
+*Desk*, with the equity and drawdown curves. The theme follows the OS on first visit; the `theme` button switches it and the choice is remembered.
 
 ### 9.5 Alerts, journal backups and event retention
 

@@ -78,6 +78,10 @@ def create_app(reader: DashboardReader, *, cache_ttl_s: float = 2.0,
     def index() -> HTMLResponse:
         return HTMLResponse(index_html)
 
+    @app.get("/favicon.ico")
+    def favicon() -> Response:
+        return Response(status_code=204)             # no icon: keeps the browser console free of a 404 per load
+
     @app.get("/api/health")
     def health() -> JSONResponse:
         return JSONResponse(reader.health())
