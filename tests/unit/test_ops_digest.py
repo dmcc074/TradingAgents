@@ -1,4 +1,4 @@
-"""Daily digest (src/ops/digest.py; specs/09 G1-G4, specs/10 T4).
+"""Daily digest (src/ops/digest.py; specs/09 G1-G4, specs/16 T4).
 
 Every figure comes from the dashboard's read-only snapshot (the same numbers the operator sees on the page) plus a
 30-day ECE; nothing is invented, missing data renders as "n/a (why)", the body stays under ntfy's 4 KiB message

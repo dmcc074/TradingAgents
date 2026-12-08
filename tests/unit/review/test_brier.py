@@ -1,4 +1,4 @@
-"""Expected calibration error (W5 digest, specs/10 T1)."""
+"""Expected calibration error (W5 digest, specs/16 T1)."""
 
 from __future__ import annotations
 

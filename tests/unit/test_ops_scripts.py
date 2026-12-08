@@ -152,7 +152,7 @@ def test_units_wire_alerts_and_point_at_real_scripts() -> None:
     assert install and not any("ta-retention" in line for line in install)
 
 
-# ---------------------------------------------------------------- W5: phone kill + daily digest (specs/10 T5)
+# ---------------------------------------------------------------- W5: phone kill + daily digest (specs/16 T5)
 def _unit(name: str) -> dict[str, list[str]]:
     """key → values for every `Key=Value` line of a unit file (comments ignored)."""
     out: dict[str, list[str]] = {}
