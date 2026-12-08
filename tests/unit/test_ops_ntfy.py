@@ -1,4 +1,4 @@
-"""Shared ntfy publish client (src/ops/ntfy.py; specs/12 T1).
+"""Shared ntfy publish client (src/ops/ntfy.py; specs/15 T1).
 
 One publish path for the daily digest and the W8 trade notifier: loopback-http or https only, Bearer token, no
 redirects (the token is never carried to another host), no proxies from the environment, 401/403 reported as

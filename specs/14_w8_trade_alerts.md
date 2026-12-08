@@ -1,4 +1,4 @@
-# 11 — W8 Trade Alerts: every paper entry and exit on the phone (Phase 1: Spec & Tool Verification)
+# 14 — W8 Trade Alerts: every paper entry and exit on the phone (Phase 1: Spec & Tool Verification)
 
 Status: **APPROVED at Gate 1 (2026-12-07)**, with operator decisions D1–D3 recorded in §6.
 Origin: the operator asked (2026-12-07) for the trader to "run 24/7, seeing each trade that it runs", with

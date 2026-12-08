@@ -279,7 +279,7 @@ def test_readme_documents_w5_and_never_enables_funnel() -> None:
     assert install and all("ta-digest.timer" in line for line in install)
 
 
-# ---------------------------------------------------------------- W8: trade alerts (specs/12 T5)
+# ---------------------------------------------------------------- W8: trade alerts (specs/15 T5)
 def test_tradebot_unit_sandbox() -> None:
     u = _unit("ta-tradebot.service")
     assert u["Type"] == ["simple"] and u["User"] == ["ta"]

@@ -1,4 +1,4 @@
-"""W8 trade notifier, pure core (src/ops/tradebot.py; specs/11, specs/12 T3).
+"""W8 trade notifier, pure core (src/ops/tradebot.py; specs/14, specs/15 T3).
 
 The journal is written with the trader's own writer (the dashboard fixtures) and read back read-only. Covers the
 configuration, the (ts, fill_id) cursor, batching and burst detection, the PAPER/LIVE label, message rendering for

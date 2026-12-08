@@ -1,4 +1,4 @@
-"""Shared ntfy publish client for the ops jobs (specs/12 T1): the daily digest and the W8 trade notifier.
+"""Shared ntfy publish client for the ops jobs (specs/15 T1): the daily digest and the W8 trade notifier.
 
 Stdlib only. The rules both callers rely on:
 - the server URL is loopback http (the local ntfy) or https; nothing else is accepted;

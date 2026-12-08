@@ -137,7 +137,7 @@ the fallback.
 ### Trade alerts (W8)
 
 Every paper entry and exit, and every trading mode change (HALTED, DEGRADED, REDUCE_ONLY, daily pause,
-started/resumed), goes to its own topic, `ta-trades` (specs/11). `ta-tradebot` reads the journal **read-only**
+started/resumed), goes to its own topic, `ta-trades` (specs/14). `ta-tradebot` reads the journal **read-only**
 through the dashboard's reader and writes only its cursor in `/var/lib/tradingagents/ops`. It is not tied to the
 trader: if it or ntfy stops, trading carries on, and the alerts wait in the journal until they can be sent. A first
 start sends one "trade alerts on" line and does not replay history. A backlog of more than 10 events arrives as one

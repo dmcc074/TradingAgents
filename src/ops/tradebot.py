@@ -1,4 +1,4 @@
-"""W8 trade notifier (specs/11, specs/12): every paper entry/exit and trading mode change, pushed to the phone.
+"""W8 trade notifier (specs/14, specs/15): every paper entry/exit and trading mode change, pushed to the phone.
 
     python -m src.ops.tradebot
 

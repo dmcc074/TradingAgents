@@ -1,4 +1,4 @@
-"""W8 trade notifier, polling loop and entry point (src/ops/tradebot.py run/main; specs/12 T4).
+"""W8 trade notifier, polling loop and entry point (src/ops/tradebot.py run/main; specs/15 T4).
 
 A fake sender (scripted ok / failed / rejected) and a recording sleep drive the loop against a real journal. Covers:
 first start anchors without replaying, the cursor moves only after an accepted send (at-least-once), backoff,

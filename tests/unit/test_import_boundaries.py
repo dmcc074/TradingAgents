@@ -81,7 +81,7 @@ def test_runtime_packages_never_import_w0_offline_research(pkg: str) -> None:
         assert not _hits(_imports(path), W0_OFFLINE), path.relative_to(ROOT).as_posix()
 
 
-# W8 T5 (specs/12): every boundary test above reads only absolute imports (level == 0). A relative import
+# W8 T5 (specs/15): every boundary test above reads only absolute imports (level == 0). A relative import
 # (`from ..execution import x`) would slip past all of them, so src/ uses absolute imports only.
 def test_src_uses_absolute_imports_only() -> None:
     for path in (ROOT / "src").rglob("*.py"):

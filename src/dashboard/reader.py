@@ -179,7 +179,7 @@ class _Open:
 def rebuild_trades(fills: Iterable[dict[str, Any]], slippage_frac: float) -> list[dict[str, Any]]:
     """Round-trip trades (flat → flat per symbol), oldest first. Each fill dict carries the FillRecord fields plus
     ``leg`` and ``decision_id`` of its order. P&L arithmetic mirrors Portfolio.apply_fill exactly.
-    ``entry_fill_id`` / ``exit_fill_id`` name the opening fill and the fill that returned it to flat (specs/12 T2)."""
+    ``entry_fill_id`` / ``exit_fill_id`` name the opening fill and the fill that returned it to flat (specs/15 T2)."""
     book: dict[str, _Open] = {}
     out: list[dict[str, Any]] = []
     for f in fills:
@@ -377,7 +377,7 @@ class DashboardReader:
 
     def closed_trades(self, db: sqlite3.Connection) -> list[dict[str, Any]]:
         """Every round trip of the current account epoch, oldest first, with full precision and fill ids: the same
-        arithmetic as the page, for the trade notifier (specs/12 T2). Not part of the page payload (50 KB budget)."""
+        arithmetic as the page, for the trade notifier (specs/15 T2). Not part of the page payload (50 KB budget)."""
         return self._trades(db)
 
     def _trades(self, db: sqlite3.Connection) -> list[dict[str, Any]]:

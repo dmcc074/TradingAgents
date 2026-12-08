@@ -1,6 +1,6 @@
-# 12 — W8 Trade Alerts: Architecture + Implementation Plan (Phases 2–3 combined)
+# 15 — W8 Trade Alerts: Architecture + Implementation Plan (Phases 2–3 combined)
 
-Status: **APPROVED at Gate 2/3 (2026-12-07).** Spec: `specs/11_w8_trade_alerts.md` (approved
+Status: **APPROVED at Gate 2/3 (2026-12-07); Phase 5 review APPROVED (2026-12-08).** Renumbered 11/12 → 14/15 to avoid clashing with main's 11_r1 / 12_w4. Spec: `specs/14_w8_trade_alerts.md` (approved
 2026-12-07, D1–D3). Phases 2 and 3 are combined, as in W5: the work is one polling job, one small extraction and
 one unit file. Approval of this document covers both gates.
 Branch `w8/trade-alerts` (from `w5/operator-ops`, which W8 builds on). Test-first per task (RED through

@@ -1,6 +1,6 @@
 [Unit]
 Description=TradingAgents trade alerts (every paper entry/exit and mode change to ntfy topic ta-trades; read-only)
-Documentation=file:///opt/tradingagents/specs/11_w8_trade_alerts.md
+Documentation=file:///opt/tradingagents/specs/14_w8_trade_alerts.md
 After=network-online.target ntfy.service
 Wants=network-online.target
 # Never Requires=/BindsTo= the trader or ntfy: the notifier failing must not touch trading, and trading never waits

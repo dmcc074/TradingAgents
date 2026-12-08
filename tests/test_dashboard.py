@@ -252,7 +252,7 @@ def test_trade_reconstruction_matches_the_portfolio_ledger(populated: dict[str, 
     assert s["account"]["equity"] == pytest.approx(pf.view().equity, abs=0.01)
 
 
-# W8 T2 (specs/12): each round trip names the fill that opened it and the fill that returned it to flat, so the
+# W8 T2 (specs/15): each round trip names the fill that opened it and the fill that returned it to flat, so the
 # trade notifier can match an exit fill to its trade exactly.
 def test_rebuild_trades_records_opening_and_flattening_fill_ids() -> None:
     _, reader = _modules()
