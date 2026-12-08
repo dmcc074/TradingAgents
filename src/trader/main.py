@@ -35,7 +35,7 @@ from src.risk.limits import load_risk_limits
 from src.state.wakeup import WakeupFilter
 from src.trader.loop import DecisionPipeline
 from src.trader.clock_monitor import ClockSkewMonitor
-from src.trader.preflight import apply_preflight_warnings, measure_clock_skew_ms, run_preflight
+from src.trader.preflight import apply_preflight_warnings, data_dir_problem, measure_clock_skew_ms, run_preflight
 from src.trader.state_store import StateRestoreError, apply_restored_modes, load_and_restore
 
 log = logging.getLogger("ta.trader")
@@ -74,7 +74,10 @@ async def run_trader(settings: Settings, stop: asyncio.Event, *, env: Mapping[st
     clock = LiveClock()
     metrics = Metrics()
     data = settings.data_dir
-    data.mkdir(parents=True, exist_ok=True)
+    problem = data_dir_problem(data)
+    if problem is not None:              # specs/18 B: REFUSED (exit 2, OnFailure alert), not an OSError traceback
+        log.critical("refusing to start: %s", problem)
+        return 2
     journal = Journal(data / "journal.sqlite3")
     await journal.start()
     mode = ModeController(ExecutionMode.PAPER, journal, clock)

@@ -129,6 +129,153 @@ def test_alert_noop_without_url_and_https_only(monkeypatch: pytest.MonkeyPatch) 
     assert sent == [("https://ntfy.example/topic", "json")]
 
 
+# ---------------------------------------------------------------- specs/18 C (T3): failure alerts to the local ntfy
+TOKEN = "tk_alert_secret_do_not_print"
+HOOK = "https://hooks.example/secret-path-token"
+
+
+def _alert_with_fakes(monkeypatch: pytest.MonkeyPatch, *, ntfy_fails: bool = False):
+    al = _load("ta_alert")
+    calls: list[tuple] = []
+
+    def fake_post(url, msg, fmt):
+        calls.append(("webhook", url, fmt))
+        return 200
+
+    def fake_ntfy(base, topic, token, title, msg):
+        calls.append(("ntfy", base, topic, token, title))
+        if ntfy_fails:
+            raise OSError("connection refused")
+        return 200
+
+    monkeypatch.setattr(al, "post", fake_post)
+    monkeypatch.setattr(al, "post_ntfy", fake_ntfy)
+    monkeypatch.setattr(al, "_run", lambda cmd: "log line")
+    return al, calls
+
+
+def test_alert_token_sends_to_local_ntfy_ops_topic(monkeypatch: pytest.MonkeyPatch) -> None:
+    al, calls = _alert_with_fakes(monkeypatch)
+    assert al.main(["ta-trader.service"], env={"TA_ALERT_TOKEN": TOKEN}) == 0
+    assert calls == [("ntfy", "http://127.0.0.1:8090", "ta-ops", TOKEN, "ta-trader.service FAILED")]
+
+
+def test_alert_ntfy_request_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    al = _load("ta_alert")
+    seen: list = []
+
+    class FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class FakeOpener:
+        def open(self, req, timeout=None):
+            seen.append((req, timeout))
+            return FakeResp()
+
+    monkeypatch.setattr(al, "_OPENER", FakeOpener())
+    assert al.post_ntfy("http://127.0.0.1:8090", "ta-ops", TOKEN, "ta-trader.service FAILED", "body") == 200
+    req, timeout = seen[0]
+    assert req.full_url == "http://127.0.0.1:8090/ta-ops" and req.get_method() == "POST" and req.data == b"body"
+    assert req.get_header("Authorization") == f"Bearer {TOKEN}"
+    assert req.get_header("Priority") == "high" and req.get_header("Title") == "ta-trader.service FAILED"
+    assert req.get_header("Tags") == "rotating_light" and timeout == al.TIMEOUT_S
+    # the opener never follows redirects (they would carry the token elsewhere) and ignores proxies
+    handlers = {type(h).__name__ for h in al._OPENER_HANDLERS}
+    assert {"ProxyHandler", "_NoRedirect"} <= handlers
+
+
+@pytest.mark.parametrize("base", ["http://evil.example", "http://10.0.0.5:8090", "ftp://127.0.0.1", "nonsense",
+                                  # M4 (Phase 5): userinfo, query, fragment or a path would misdeliver silently
+                                  "http://evil.com@localhost:8090", "http://user:pw@127.0.0.1:8090",
+                                  "http://127.0.0.1:8090?x=1", "http://127.0.0.1:8090#f",
+                                  "http://127.0.0.1:8090/ta-cmd", "https://box.ts.net/sub/path"])
+def test_alert_ntfy_url_must_be_loopback_http_or_https(monkeypatch: pytest.MonkeyPatch, base: str) -> None:
+    al, calls = _alert_with_fakes(monkeypatch)
+    assert al.main(["ta-trader.service"], env={"TA_ALERT_TOKEN": TOKEN, "TA_NTFY_URL": base}) == 2
+    assert calls == []
+
+
+def test_alert_ntfy_https_and_localhost_are_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    al, calls = _alert_with_fakes(monkeypatch)
+    for base in ("https://box.tail1234.ts.net", "http://localhost:8090/", "http://127.0.0.1:8090"):
+        assert al.main(["ta-trader.service"], env={"TA_ALERT_TOKEN": TOKEN, "TA_NTFY_URL": base}) == 0
+    assert [c[1] for c in calls] == ["https://box.tail1234.ts.net", "http://localhost:8090", "http://127.0.0.1:8090"]
+
+
+def test_alert_ntfy_body_fits_ntfy_message_limit_in_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M5 (Phase 5): MAX_BODY counts characters; multibyte logs (the trader logs '±') must still fit ntfy's
+    4096-byte message limit, cut on a character boundary."""
+    al = _load("ta_alert")
+    seen: list = []
+
+    class FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class FakeOpener:
+        def open(self, req, timeout=None):
+            seen.append(req)
+            return FakeResp()
+
+    monkeypatch.setattr(al, "_OPENER", FakeOpener())
+    al.post_ntfy("http://127.0.0.1:8090", "ta-ops", TOKEN, "t", "±" * al.MAX_BODY)
+    assert len(seen[0].data) <= al.NTFY_MAX_BYTES < 4096
+    seen[0].data.decode("utf-8")                              # no split character
+
+
+@pytest.mark.parametrize("topic", ["ta ops", "../ta-cmd", "ta-ops/x", "", "x" * 65])
+def test_alert_bad_topic_is_refused(monkeypatch: pytest.MonkeyPatch, topic: str) -> None:
+    al, calls = _alert_with_fakes(monkeypatch)
+    assert al.main(["ta-trader.service"], env={"TA_ALERT_TOKEN": TOKEN, "TA_ALERT_TOPIC": topic}) == 2
+    assert calls == []
+
+
+def test_alert_both_channels_are_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    al, calls = _alert_with_fakes(monkeypatch)
+    assert al.main(["ta-trader.service"], env={"TA_ALERT_TOKEN": TOKEN, "ALERT_WEBHOOK_URL": HOOK}) == 0
+    assert [c[0] for c in calls] == ["webhook", "ntfy"]
+
+
+def test_alert_ntfy_failure_is_exit_1_and_webhook_still_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    al, calls = _alert_with_fakes(monkeypatch, ntfy_fails=True)
+    assert al.main(["ta-trader.service"], env={"TA_ALERT_TOKEN": TOKEN, "ALERT_WEBHOOK_URL": HOOK}) == 1
+    assert [c[0] for c in calls] == ["webhook", "ntfy"]
+
+
+def test_alert_invalid_webhook_still_sends_ntfy(monkeypatch: pytest.MonkeyPatch) -> None:
+    al, calls = _alert_with_fakes(monkeypatch)
+    assert al.main(["ta-trader.service"], env={"TA_ALERT_TOKEN": TOKEN,
+                                               "ALERT_WEBHOOK_URL": "http://insecure.example/x"}) == 2
+    assert [c[0] for c in calls] == ["ntfy"]
+
+
+def test_alert_never_prints_token_or_webhook_url(monkeypatch: pytest.MonkeyPatch,
+                                                 capsys: pytest.CaptureFixture[str]) -> None:
+    for fails in (False, True):
+        al, _ = _alert_with_fakes(monkeypatch, ntfy_fails=fails)
+        al.main(["ta-trader.service"], env={"TA_ALERT_TOKEN": TOKEN, "ALERT_WEBHOOK_URL": HOOK})
+        out = capsys.readouterr()
+        assert TOKEN not in out.out + out.err and HOOK not in out.out + out.err
+        assert "ta-ops" in out.out + out.err
+
+
+def test_ops_env_example_has_alert_ntfy_keys() -> None:
+    e = _env_example()
+    assert e["TA_ALERT_TOKEN"] == "" and e["TA_ALERT_TOPIC"] == "ta-ops"
+    assert "TA_ALERT_TOKEN" in (DEPLOY / "ta-alert@.service").read_text(encoding="utf-8")
+
+
 def test_alert_message_is_bounded() -> None:
     al = _load("ta_alert")
     msg = al.build_message("ta-trader.service", "Result=exit-code ExecMainStatus=1", "x" * 10_000, "host")
@@ -344,3 +491,24 @@ def test_readme_and_runbook_document_w8() -> None:
     # the phone only READS ta-trades; nothing on the server subscribes to it (output only)
     assert "ntfy access phone ta-trades rw" not in readme + runbook
     assert "ta-trades" in runbook and "### C4. Trade alerts" in runbook
+
+
+# ---------------------------------------------------------------- specs/18 D (T4): docs
+def test_readme_documents_the_alert_ntfy_channel() -> None:
+    readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
+    assert "TA_ALERT_TOKEN" in readme
+    assert "ntfy access ta-alert ta-ops wo" in readme             # write-only on its topic, nothing else
+    assert "ntfy token add --label=alert ta-alert" in readme
+    # M6 (Phase 5): no password on the sudo command line (sudo logs it); never create ops.env world-readable
+    recipe = readme[readme.index("Failure alerts to the phone"):readme.index("Journal backups")]
+    assert "NTFY_PASSWORD" not in recipe and "test -f /etc/tradingagents/ops.env" in recipe
+
+
+def test_relative_paths_are_marked_dev_only() -> None:
+    root = DEPLOY.parents[1]
+    example = (root / ".env.example").read_text(encoding="utf-8")
+    assert "dev PC only" in example and "/var/lib/tradingagents" in example
+    readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
+    step3 = next(line for line in readme.splitlines() if line.startswith("3. Create `/etc/tradingagents/trader.env`"))
+    assert "absolute" in step3
+    assert "read-only" in readme and "refuses to start" in readme
