@@ -7,8 +7,10 @@ but live is unreachable in this build anyway.
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from typesafe_sdk.constants import DEFAULT_BASE_URL as JEV_URL
@@ -57,6 +59,20 @@ def apply_preflight_warnings(pipeline: Any, report: PreflightReport) -> None:
         pipeline.degrade("clock", clock[0].detail)
     if other:
         pipeline.degrade("preflight", "warnings: " + ", ".join(c.name for c in other))
+
+
+SERVER_DATA_HINT = "On the server set TA_DATA_DIR=/var/lib/tradingagents/data in /etc/tradingagents/trader.env."
+
+
+def data_dir_problem(path: Path) -> str | None:
+    """None if ``path`` exists (created if needed) and is writable; otherwise one actionable sentence (specs/18 B)."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return f"data dir {path} cannot be created ({exc.strerror or exc}). {SERVER_DATA_HINT}"
+    if not os.access(path, os.W_OK):
+        return f"data dir {path} is not writable. {SERVER_DATA_HINT}"
+    return None
 
 
 async def measure_clock_skew_ms(info_url: str = INFO_URL, coin: str = "BTC", *, samples: int = SKEW_SAMPLES,
@@ -121,14 +137,14 @@ async def run_preflight(settings: Settings, *, jev_client: Any | None = None, ne
         checks.append(Check("kill_switch", False, str(exc), critical=True))
     # data dir
     data = settings.data_dir
-    try:
-        data.mkdir(parents=True, exist_ok=True)
+    problem = data_dir_problem(data)
+    if problem is not None:
+        checks.append(Check("data_dir", False, problem, critical=True))
+    else:
         onedrive = "onedrive" in str(data.resolve()).lower()
         checks.append(Check("data_dir", not onedrive,
                             f"{data} is inside OneDrive: sync can lock SQLite/WAL files; prefer a local path"
                             if onedrive else str(data)))
-    except OSError as exc:
-        checks.append(Check("data_dir", False, str(exc), critical=True))
     if network:
         tls = await tls_self_test([INFO_URL, JEV_URL])
         checks.append(Check("tls", all(tls.values()), ", ".join(f"{u}: {'ok' if v else 'FAILED'}"
