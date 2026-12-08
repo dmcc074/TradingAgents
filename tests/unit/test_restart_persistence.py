@@ -238,3 +238,64 @@ async def test_reset_state_archives_and_clears(tmp_path: Path) -> None:
     assert w.journal.load_state() is None
     assert w.journal.rows("SELECT COUNT(*) FROM trader_state_archive")[0][0] == 1
     assert w.journal.reset_state(NOW) is False
+
+
+# ----------------------------------------------------------------------------- P1 (specs/17): fresh account
+def _fill_rows(w: World) -> dict[str, str]:
+    return {fid: raw for fid, raw in w.journal.rows("SELECT fill_id, json FROM fills")}
+
+
+def _seq(fid: str) -> int:
+    return int(fid.removeprefix("paper-"))
+
+
+async def _fresh_restart_keeps_history(tmp_path: Path, w: World) -> tuple[World, dict[str, str]]:
+    old = _fill_rows(w)
+    assert old, "the scenario needs fills in the journal"
+    w2, report = await _restart(tmp_path, w)
+    assert report is None                                            # a fresh account: no saved state
+    w2.mode.transition(Mode.PAPER_RUNNING, "test")
+    await _enter_long(w2)
+    after = _fill_rows(w2)
+    new = set(after) - set(old)
+    assert new, "the new account must add fill rows, not overwrite old ones"
+    assert min(_seq(f) for f in new) == max(_seq(f) for f in old) + 1
+    assert {f: after[f] for f in old} == old                        # every old row byte-identical
+    return w2, old
+
+
+async def test_fresh_start_after_reset_never_reuses_fill_ids(tmp_path: Path) -> None:
+    w = await _world(tmp_path)
+    w.mode.transition(Mode.PAPER_RUNNING, "test")
+    await _enter_long(w)
+    assert w.journal.reset_state(NOW) is True                        # operator reset (README step 7)
+    await _fresh_restart_keeps_history(tmp_path, w)
+
+
+async def test_fresh_start_after_a_run_that_never_saved_never_reuses_fill_ids(tmp_path: Path) -> None:
+    w = await _world(tmp_path)
+    w.mode.transition(Mode.PAPER_RUNNING, "test")
+    w.pipeline.persist_state = False                                 # crash before the first state save
+    await _enter_long(w)
+    assert w.journal.load_state() is None
+    await _fresh_restart_keeps_history(tmp_path, w)
+
+
+async def test_fresh_start_logs_where_numbering_continues(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    w = await _world(tmp_path)
+    w.mode.transition(Mode.PAPER_RUNNING, "test")
+    await _enter_long(w)
+    top = max(_seq(f) for f in _fill_rows(w))
+    w.journal.reset_state(NOW)
+    with caplog.at_level("INFO"):
+        await _restart(tmp_path, w)
+    assert f"fill ids continue after paper-{top:08d}" in caplog.text
+
+
+async def test_fresh_start_on_an_empty_journal_starts_at_one(tmp_path: Path) -> None:
+    w = await _world(tmp_path)
+    w2, report = await _restart(tmp_path, w)
+    assert report is None
+    w2.mode.transition(Mode.PAPER_RUNNING, "test")
+    await _enter_long(w2)
+    assert min(_fill_rows(w2)) == "paper-00000001"

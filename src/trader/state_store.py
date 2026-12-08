@@ -14,6 +14,7 @@ position in a symbol that is no longer configured refuses the start (exit 2) unt
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, fields
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -29,6 +30,7 @@ if TYPE_CHECKING:  # pragma: no cover
 STATE_VERSION = 1
 STICKY_REASONS = frozenset({"unprotected"})        # operator review; "preflight" re-runs, "reflex" re-probes
 FILL_PREFIX = "paper-"
+log = logging.getLogger(__name__)
 
 
 class StateRestoreError(ConfigError):
@@ -130,6 +132,12 @@ async def load_and_restore(p: "DecisionPipeline") -> RestoreReport | None:
     """None = no saved state (fresh account). Raises StateRestoreError when the saved state is unusable."""
     raw = p.journal.load_state_json()
     if raw is None:
+        # fresh account, but the journal may already hold fills (after --reset-state, or a run that never saved):
+        # continue the numbering, or the new account's fills would overwrite the old ones (specs/17 P1)
+        top = p.journal.max_fill_seq(FILL_PREFIX)
+        p.exchange.seed_fill_seq(top)
+        if top:
+            log.info("fresh paper account; fill ids continue after %s%08d", FILL_PREFIX, top)
         return None
     try:
         data = json.loads(raw)
