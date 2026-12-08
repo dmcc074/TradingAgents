@@ -68,3 +68,101 @@ ntfy user `ta-alert` with `wo` on `ta-ops` only. `ta-alert@.service` gains the s
   refuses an unwritable kill-switch directory, which covered E1 here. Revisit if a mismatch is ever possible with
   both paths writable.
 - Any strategy, risk or calibration change.
+
+---
+
+# Phases 2–3: Architecture + Implementation Plan (combined; awaiting Gate 2/3)
+
+## 6. Phase 2 findings (2026-12-08)
+
+- `measure_clock_skew_ms` has two callers, preflight and `ClockSkewMonitor` (through `main.py`), and no direct
+  test. Its signature `() -> Awaitable[float]` is all the monitor needs, so the monitor and its tests are unchanged.
+- The monitor runs as its own asyncio task (`main.py`, `clock_mon.run`), so a slower measurement never delays a
+  decision.
+- Preflight already turns a data-dir `OSError` into a critical failure (exit 2). The crash in E2 happens only
+  because `run_trader` calls `data.mkdir()` earlier, before the journal opens. An existing but read-only directory
+  passes `mkdir(exist_ok=True)` and would fail later in SQLite, so the check must also test writability.
+- `ta_alert.py` runs on the system `python3` from `deploy/ubuntu/` and **cannot import `src/`**: the venv may be
+  what broke. `ta_killbot.py` already carries its own stdlib loopback-ntfy helper (no proxies, no redirects, Bearer
+  only, https or loopback-http only) for the same reason. The alerter copies that pattern rather than sharing it.
+- `TA_NTFY_URL` is already an `ops.env` key (killbot, digest, tradebot), so the alerter reuses it. The phone already
+  reads `ta-ops`.
+- The dev PC is Windows: `os.access` ignores read-only *directories* there. Tests simulate `EROFS` by monkeypatching,
+  not with real permissions.
+
+## 7. Design
+
+**A. `src/trader/preflight.py`**
+
+```python
+SKEW_SAMPLES = 7        # D1
+SKEW_MIN_OK = 4         # fewer successful samples → raise (fail closed)
+SKEW_GAP_S = 0.5        # spacing; wider than the 0.2 s in §3 so samples see different book updates
+
+async def measure_clock_skew_ms(info_url=INFO_URL, coin="BTC", *, samples=SKEW_SAMPLES, min_ok=SKEW_MIN_OK,
+                                gap_s=SKEW_GAP_S, post=None, now=time.time, sleep=asyncio.sleep) -> float:
+    """min over samples of (local mid-RTT − l2Book time). One AsyncClient reused; post/now/sleep injectable."""
+
+def data_dir_problem(path: Path) -> str | None:
+    """None if path exists (created if needed) and is writable; else one actionable sentence."""
+```
+
+- A per-sample failure (HTTP error, missing or non-numeric `time`) is counted, not raised. If fewer than `min_ok`
+  samples succeed, it raises `RuntimeError("clock skew: only k/N samples ...")`. Both callers already treat any
+  exception as "unknown → DEGRADED".
+- Preflight's message becomes `local - exchange = +NNN ms (min of k samples)`.
+- The preflight `data_dir` check calls `data_dir_problem` and keeps the existing OneDrive warning.
+- Cost per check: about 7 × (0.32 s RTT + 0.5 s) ≈ 6 s, off the decision path. Startup is about 6 s slower.
+  Request weight is 14 per check.
+
+**B. `src/trader/main.py`.** Replace the bare `data.mkdir()` with `data_dir_problem(data)`. If it returns a
+problem, log it as `CRITICAL` and return 2, before the journal opens. Message:
+`refusing to start: data dir <path> is not writable (<error>). On the server set TA_DATA_DIR=/var/lib/tradingagents/data in /etc/tradingagents/trader.env.`
+
+**C. `deploy/ubuntu/ta_alert.py`** (stdlib only)
+
+- New `ops.env` keys: `TA_ALERT_TOKEN` (empty = channel off) and `TA_ALERT_TOPIC` (default `ta-ops`, must match
+  `[A-Za-z0-9_-]{1,64}`). It reuses `TA_NTFY_URL` (default `http://127.0.0.1:8090`, https or loopback-http only).
+- The message is built once and sent to every configured channel: webhook (existing behaviour) and ntfy (new). The
+  ntfy POST uses headers `Authorization: Bearer`, `Title: <unit> FAILED` (ASCII), `Priority: high` and
+  `Tags: rotating_light`, through a no-proxy, no-redirect opener.
+- Exit codes:
+  - 0: everything configured was sent, or nothing is configured (opt-in, as now).
+  - 1: a send failed.
+  - 2: a configured channel is invalid. The other, valid channel is still sent first, so an alert goes out whenever
+    one can.
+- It never prints the token or the webhook URL. It prints the topic and HTTP status only.
+- `ta-alert@.service`: comment update only (D3: no IP restriction).
+- `ops.env.example`: the two new keys, empty or defaulted.
+
+**D. Docs.**
+- `.env.example`: lines 10–11 get the comment `dev PC only: on the Ubuntu server use absolute paths under /var/lib/tradingagents`.
+- deploy README:
+  - step 3: say what goes wrong with the relative defaults.
+  - Alerts section: an ntfy recipe (`ta-alert` user, `wo` on `ta-ops`, token → `TA_ALERT_TOKEN`) and a test command.
+
+## 8. Tasks (test-first; one commit each)
+
+| # | Task | Tests first (red → green) |
+|---|---|---|
+| T1 | A: min-of-N skew measure | New `tests/unit/test_clock_skew_measure.py`, all with fake `post`/`now`/`sleep` and no network: **(a)** returns the minimum of 7; **(b)** E5 replay: 10 000 seeded draws of 7 from the 40 E5 samples → false rate (> 500) < 1 % (H1); **(c)** E5 samples + 500 ms → every draw > 500 (H2); **(d)** 3 of 7 succeed → raises; 4 of 7 → returns the min of the 4; **(e)** sleeps between samples, not after the last. |
+| T2 | B: data-dir refusal | New `tests/unit/test_data_dir_refusal.py`: `data_dir_problem` → None for a writable tmp dir; a sentence naming the path and `TA_DATA_DIR` when `mkdir` raises `OSError(EROFS)` or `os.access` says not writable (monkeypatched); `run_trader` returns **2** without opening the journal; the preflight `data_dir` check uses the same helper (critical). |
+| T3 | C: alerter ntfy channel | Extend `tests/unit/test_ops_scripts.py`: token → one POST to `http://127.0.0.1:8090/ta-ops` with Bearer, `Priority: high` and an ASCII title; `TA_NTFY_URL=http://evil.example` → exit 2, nothing sent to it; a bad topic → exit 2; no token and no webhook → 0, nothing sent (existing test kept); both channels → both sent; ntfy send fails → 1; token and URL never in stdout/stderr (capsys); `ops.env.example` has both keys, empty token. |
+| T4 | D: docs | `test_ops_scripts`: the deploy README documents `TA_ALERT_TOKEN` and `ntfy access ta-alert ta-ops wo`; `.env.example` carries the dev-only note. |
+
+Then the full `pytest` suite, Phase 5 review (code-reviewer), and a PR.
+
+## 9. Files touched
+
+`src/trader/preflight.py`, `src/trader/main.py`, `deploy/ubuntu/ta_alert.py`, `deploy/ubuntu/ta-alert@.service`
+(comment), `deploy/ubuntu/ops.env.example`, `deploy/ubuntu/README.md`, `.env.example`, plus the tests above.
+Nothing in `src/risk/`, `src/execution/`, `src/reflex/`, `config/`, or the threshold (H5).
+
+## 10. Rollout (Phase 6, operator)
+
+1. Merge, then on the server: `git pull`, then `sudo systemctl restart ta-trader`. Nothing else needs restarting,
+   and no `uv sync` is needed (no dependency change).
+2. Alert channel: create the `ta-alert` ntfy user, token and `TA_ALERT_TOKEN`, then send a test alert:
+   `sudo systemctl start ta-alert@ta-nightly.service.service`. It should arrive on the phone at high priority.
+3. **Acceptance on the real server (H1):** run the new measure 50 times as `ta`. Expect 0–1 results > 500 ms, and
+   the trader log shows `min of 7 samples`.
