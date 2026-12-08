@@ -300,6 +300,8 @@ def test_tradebot_unit_sandbox() -> None:
                        ("IPAddressDeny", "any")):
         assert u.get(key) == [value], key
     assert u.get("MemoryMax") and u.get("Nice") == ["10"]
+    # review I1: a crash loop must end in a failed unit (OnFailure= fires), not restart silently for ever
+    assert u["StartLimitIntervalSec"] == ["1800"] and u["StartLimitBurst"] == ["3"]
     # T1: never tied to the trader or ntfy: the notifier failing must not touch trading
     assert "Requires" not in u and "BindsTo" not in u and "PartOf" not in u
     assert "ta-trader.service" not in " ".join(u.get("Wants", []) + u.get("After", []))

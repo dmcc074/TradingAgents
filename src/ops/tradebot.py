@@ -13,7 +13,10 @@ and saving can repeat one message (its fill id makes the repeat recognisable). W
 the journal and the loop backs off 5/10/20/60 s; a backlog larger than TA_TRADES_BURST_MAX becomes one summary.
 
 Exit codes: 0 = unconfigured (no TA_TRADES_TOKEN), 2 = bad configuration, token rejected (HTTP 401/403) or the
-cursor cannot be saved: these need a human, so the unit stops and OnFailure= alerts. A crash exits 1 (restarted).
+cursor cannot be saved: these need a human, so the unit stops and OnFailure= alerts. An unparseable journal row is
+sent as an "unreadable" alert and never blocks the queue; a message ntfy refuses for good (4xx) is skipped and noted
+in the next one. Anything else unexpected crashes the process (exit 1): systemd restarts it, and the unit's start
+limit turns a crash loop into a failed unit, which fires OnFailure= (review I1).
 """
 
 from __future__ import annotations
@@ -88,9 +91,10 @@ class Config:
 # ---------------------------------------------------------------- events
 @dataclass(frozen=True)
 class FillEvent:
+    seq: int                       # fills.rowid: journal insertion order, the cursor's key (never the clock)
     fill_id: str
     client_order_id: str
-    ts: str                        # the journal's fills.ts (UTC ISO): the cursor's order key with fill_id
+    ts: str                        # the journal's fills.ts (display and interleaving only)
     symbol: str
     side: str
     qty: float
@@ -99,6 +103,7 @@ class FillEvent:
     liquidity: str
     leg: str | None                # None when the fill has no order row
     decision_id: str | None
+    readable: bool = True          # False: the row's JSON could not be parsed (sent as "unreadable", never blocks)
 
 
 @dataclass(frozen=True)
@@ -124,17 +129,21 @@ class Message:
 # ---------------------------------------------------------------- cursor
 @dataclass(frozen=True)
 class Cursor:
-    """Everything at or before (fill_ts, fill_id) and mode id ``mode_id`` has been sent (or deliberately skipped).
+    """Every fill with rowid <= ``fill_seq`` and every mode change with id <= ``mode_id`` has been sent (or skipped
+    on purpose). ``fill_id`` / ``fill_ts`` describe that last fill for messages only; they never order anything.
 
-    Fills are keyed by (ts, fill_id), not rowid: the fills table has a TEXT primary key, so its rowid is not stable
-    across VACUUM. Journal timestamps are UTC ISO strings, so text order is time order."""
-    fill_ts: str
-    fill_id: str
+    Fills are keyed by journal insertion order (rowid), not by timestamp: fill timestamps come from the trader's wall
+    clock, and a clock stepped backwards would otherwise hide a fill behind the cursor for ever (review M1). Nothing
+    VACUUMs the journal; if something ever did and renumbered rows, the cursor would sit ahead of the journal, which
+    ``moved_backwards`` turns into a loud re-anchor."""
+    fill_seq: int
     mode_id: int
+    fill_id: str = ""
+    fill_ts: str = ""
 
     def advance(self, ev: Event) -> "Cursor":
         if isinstance(ev, FillEvent):
-            return replace(self, fill_ts=ev.ts, fill_id=ev.fill_id)
+            return replace(self, fill_seq=max(self.fill_seq, ev.seq), fill_id=ev.fill_id, fill_ts=ev.ts)
         return replace(self, mode_id=max(self.mode_id, ev.id))
 
     @classmethod
@@ -145,52 +154,67 @@ class Cursor:
             return None
         if not isinstance(d, dict):
             return None
-        ts, fid, mid = d.get("fill_ts"), d.get("fill_id"), d.get("mode_id")
-        if not (isinstance(ts, str) and isinstance(fid, str) and type(mid) is int and mid >= 0):
+        seq, mid = d.get("fill_seq"), d.get("mode_id")
+        fid, ts = d.get("fill_id", ""), d.get("fill_ts", "")
+        if not (type(seq) is int and seq >= 0 and type(mid) is int and mid >= 0
+                and isinstance(fid, str) and isinstance(ts, str)):
             return None
-        return cls(fill_ts=ts, fill_id=fid, mode_id=mid)
+        return cls(fill_seq=seq, mode_id=mid, fill_id=fid, fill_ts=ts)
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"fill_ts": self.fill_ts, "fill_id": self.fill_id, "mode_id": self.mode_id}, fh)
+            json.dump({"fill_seq": self.fill_seq, "mode_id": self.mode_id, "fill_id": self.fill_id,
+                       "fill_ts": self.fill_ts}, fh)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
 
 
-START = Cursor(fill_ts="", fill_id="", mode_id=0)
+START = Cursor(fill_seq=0, mode_id=0)
 
 
 # ---------------------------------------------------------------- reading the journal
-_AFTER = "(f.ts > ? OR (f.ts = ? AND f.fill_id > ?))"
-
-
 @dataclass(frozen=True)
 class Batch:
-    fills: list[FillEvent]
-    modes: list[ModeEvent]
+    fills: list[FillEvent]         # in insertion order
+    modes: list[ModeEvent]         # in id order
     truncated: bool                # more than `limit` events pending: the caller sends a summary instead
 
     def events(self) -> list[Event]:
-        """Fills and mode changes in time order; at the same instant a fill reads before the mode change."""
-        keyed: list[tuple[tuple[str, int, str], Event]] = [((f.ts, 0, f.fill_id), f) for f in self.fills]
-        keyed += [((m.ts, 1, f"{m.id:012d}"), m) for m in self.modes]
-        return [e for _, e in sorted(keyed, key=lambda kv: kv[0])]
+        """Fills and mode changes interleaved by time for reading, but each list stays in its own commit order, so
+        advancing the cursor event by event never jumps over an unsent lower-numbered event (a merge, not a sort).
+        At the same instant a fill reads before the mode change."""
+        out: list[Event] = []
+        i = j = 0
+        while i < len(self.fills) or j < len(self.modes):
+            if j >= len(self.modes) or (i < len(self.fills) and self.fills[i].ts <= self.modes[j].ts):
+                out.append(self.fills[i])
+                i += 1
+            else:
+                out.append(self.modes[j])
+                j += 1
+        return out
+
+
+def _fill_event(seq: int, fid: str, cid: str, ts: str, raw: str, leg: str | None, did: str | None) -> FillEvent:
+    try:
+        d = json.loads(raw)
+        return FillEvent(seq=seq, fill_id=fid, client_order_id=cid, ts=ts, symbol=str(d["symbol"]),
+                         side=str(d["side"]), qty=float(d["qty"]), price=float(d["price"]), fee=float(d["fee"]),
+                         liquidity=str(d.get("liquidity", "?")), leg=leg, decision_id=did)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return FillEvent(seq=seq, fill_id=str(fid), client_order_id=str(cid), ts=str(ts), symbol="?", side="?",
+                         qty=0.0, price=0.0, fee=0.0, liquidity="?", leg=leg, decision_id=did, readable=False)
 
 
 def pending(db: sqlite3.Connection, cursor: Cursor, limit: int) -> Batch:
     rows = db.execute(
-        "SELECT f.fill_id, f.client_order_id, f.ts, f.json, o.leg, o.decision_id FROM fills f "
-        f"LEFT JOIN orders o ON o.client_order_id = f.client_order_id WHERE {_AFTER} "
-        "ORDER BY f.ts, f.fill_id LIMIT ?", (cursor.fill_ts, cursor.fill_ts, cursor.fill_id, limit + 1)).fetchall()
-    fills = []
-    for fid, cid, ts, raw, leg, did in rows:
-        d = json.loads(raw)
-        fills.append(FillEvent(fill_id=fid, client_order_id=cid, ts=ts, symbol=d["symbol"], side=d["side"],
-                               qty=float(d["qty"]), price=float(d["price"]), fee=float(d["fee"]),
-                               liquidity=d.get("liquidity", "?"), leg=leg, decision_id=did))
+        "SELECT f.rowid, f.fill_id, f.client_order_id, f.ts, f.json, o.leg, o.decision_id FROM fills f "
+        "LEFT JOIN orders o ON o.client_order_id = f.client_order_id WHERE f.rowid > ? "
+        "ORDER BY f.rowid LIMIT ?", (cursor.fill_seq, limit + 1)).fetchall()
+    fills = [_fill_event(*r) for r in rows]
     modes = [ModeEvent(id=i, ts=ts, from_mode=a, to_mode=b, reason=r) for i, ts, a, b, r in db.execute(
         "SELECT id, ts, from_mode, to_mode, reason FROM mode_transitions WHERE id > ? ORDER BY id LIMIT ?",
         (cursor.mode_id, limit + 1))]
@@ -199,15 +223,17 @@ def pending(db: sqlite3.Connection, cursor: Cursor, limit: int) -> Batch:
 
 def anchor(db: sqlite3.Connection) -> Cursor:
     """The newest event in the journal: start here instead of replaying history."""
-    row = db.execute("SELECT ts, fill_id FROM fills ORDER BY ts DESC, fill_id DESC LIMIT 1").fetchone()
+    row = db.execute("SELECT rowid, fill_id, ts FROM fills ORDER BY rowid DESC LIMIT 1").fetchone()
     mid = db.execute("SELECT MAX(id) FROM mode_transitions").fetchone()[0]
-    return Cursor(fill_ts=row[0] if row else "", fill_id=row[1] if row else "", mode_id=int(mid or 0))
+    if row is None:
+        return Cursor(fill_seq=0, mode_id=int(mid or 0))
+    return Cursor(fill_seq=int(row[0]), mode_id=int(mid or 0), fill_id=str(row[1]), fill_ts=str(row[2]))
 
 
 def moved_backwards(db: sqlite3.Connection, cursor: Cursor) -> bool:
-    """True when the cursor is ahead of the journal (e.g. restored from a backup)."""
+    """True when the cursor is ahead of the journal (restored from a backup, or rows renumbered)."""
     a = anchor(db)
-    return (cursor.fill_ts, cursor.fill_id) > (a.fill_ts, a.fill_id) or cursor.mode_id > a.mode_id
+    return cursor.fill_seq > a.fill_seq or cursor.mode_id > a.mode_id
 
 
 def label(db: sqlite3.Connection) -> str:
@@ -221,11 +247,12 @@ def label(db: sqlite3.Connection) -> str:
 @dataclass
 class Context:
     label: str
-    brackets: dict[str, dict[str, float]]            # decision_id → {"stop": px, "tp": px} (only those found)
+    brackets: dict[str, dict[str, float | str]]      # decision_id → {"stop": px | "REJECTED", "tp": …} (found only)
     signals: dict[str, tuple[str, float]]            # decision_id → (source, confidence)
     first_fill: dict[str, str]                       # entry client_order_id → its first fill_id
     closed: dict[str, dict[str, Any]]                # exit fill_id → round trip (dashboard arithmetic)
     account: dict[str, Any] | None                   # dashboard account block, when an exit is in the batch
+    pnl_unavailable: bool = False                    # closed_trades failed: exits say so instead of guessing
 
 
 def _marks(n: int) -> str:
@@ -234,14 +261,21 @@ def _marks(n: int) -> str:
 
 def build_context(db: sqlite3.Connection, reader: DashboardReader, fills: list[FillEvent], lbl: str) -> Context:
     dids = sorted({f.decision_id for f in fills if f.decision_id})
-    brackets: dict[str, dict[str, float]] = {}
+    brackets: dict[str, dict[str, float | str]] = {}
     signals: dict[str, tuple[str, float]] = {}
     if dids:
-        for did, leg, raw in db.execute(f"SELECT decision_id, leg, json FROM orders WHERE decision_id IN "
-                                        f"({_marks(len(dids))}) AND leg IN ('stop', 'tp')", dids):
-            px = json.loads(raw).get("trigger_px" if leg == "stop" else "limit_px")
-            if isinstance(px, (int, float)) and px > 0:
-                brackets.setdefault(did, {})[leg] = float(px)
+        for did, leg, status, raw in db.execute(f"SELECT decision_id, leg, status, json FROM orders WHERE "
+                                                f"decision_id IN ({_marks(len(dids))}) AND leg IN ('stop', 'tp')",
+                                                dids):
+            if status == "rejected":                         # a failed submit is journaled with the same leg
+                brackets.setdefault(did, {})[leg] = "REJECTED"
+                continue
+            try:
+                p = json.loads(raw).get("trigger_px" if leg == "stop" else "limit_px")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(p, (int, float)) and not isinstance(p, bool) and p > 0:
+                brackets.setdefault(did, {})[leg] = float(p)
         for did, source, conf in db.execute(f"SELECT decision_id, source, confidence FROM decisions WHERE "
                                             f"decision_id IN ({_marks(len(dids))})", dids):
             signals[did] = (str(source), float(conf))
@@ -249,15 +283,27 @@ def build_context(db: sqlite3.Connection, reader: DashboardReader, fills: list[F
     first_fill: dict[str, str] = {}
     if cids:
         for cid, fid in db.execute(f"SELECT client_order_id, fill_id FROM fills WHERE client_order_id IN "
-                                   f"({_marks(len(cids))}) ORDER BY ts, fill_id", cids):
+                                   f"({_marks(len(cids))}) ORDER BY rowid", cids):
             first_fill.setdefault(cid, fid)
     closed: dict[str, dict[str, Any]] = {}
     account = None
+    unavailable = False
     if any(f.leg in EXIT_LEGS for f in fills):
-        closed = {t["exit_fill_id"]: t for t in reader.closed_trades(db) if t.get("exit_fill_id")}
+        trades = _closed_trades(reader, db)
+        unavailable = trades is None
+        closed = {t["exit_fill_id"]: t for t in trades or [] if t.get("exit_fill_id")}
         account = _account(reader)
     return Context(label=lbl, brackets=brackets, signals=signals, first_fill=first_fill, closed=closed,
-                   account=account)
+                   account=account, pnl_unavailable=unavailable)
+
+
+def _closed_trades(reader: DashboardReader, db: sqlite3.Connection) -> list[dict[str, Any]] | None:
+    """None when the round trips cannot be rebuilt (a malformed row): alerts still go out, without P&L."""
+    try:
+        return reader.closed_trades(db)
+    except (ValueError, KeyError, TypeError, ZeroDivisionError, AttributeError) as exc:
+        _log(f"round trips unavailable ({type(exc).__name__}); exits are sent without P&L")
+        return None
 
 
 def _account(reader: DashboardReader) -> dict[str, Any] | None:
@@ -311,6 +357,10 @@ def one_line(text: str, n: int = REASON_MAX) -> str:
 
 # ---------------------------------------------------------------- rendering
 def render_fill(f: FillEvent, ctx: Context) -> Message:
+    if not f.readable:
+        return Message(f"{ctx.label} - fill {f.fill_id} unreadable",
+                       f"the journal row could not be parsed; check the dashboard\nfill {f.fill_id}", P_HIGH,
+                       "grey_question")
     core = f"{qty(f.qty)} @ {px(f.price)} ({f.liquidity}) · fee {usd(f.fee)}"
     tail = f"fill {f.fill_id}"
     if f.leg == "entry":
@@ -319,8 +369,7 @@ def render_fill(f: FillEvent, ctx: Context) -> Message:
             return Message(f"{ctx.label} - {f.symbol} {side} added", f"{core}\n{tail}", P_DEFAULT, "heavy_plus_sign")
         lines = [core]
         b = ctx.brackets.get(f.decision_id or "", {})
-        bl = [s for s in ((f"stop {px(b['stop'])}" if "stop" in b else ""),
-                          (f"TP {px(b['tp'])}" if "tp" in b else "")) if s]
+        bl = [f"{name} {_bracket(b[leg])}" for leg, name in (("stop", "stop"), ("tp", "TP")) if leg in b]
         if bl:
             lines.append(" · ".join(bl))
         sig = ctx.signals.get(f.decision_id or "")
@@ -328,15 +377,27 @@ def render_fill(f: FillEvent, ctx: Context) -> Message:
             lines.append(f"signal {sig[0]}, conf {sig[1]:.2f}")        # Jev dispersion, never a probability
         lines.append(tail)
         tag = "chart_with_upwards_trend" if side == "LONG" else "chart_with_downwards_trend"
+        if b.get("stop") == "REJECTED":                       # an unprotected position: say so loudly
+            return Message(f"{ctx.label} - {f.symbol} {side} opened - STOP REJECTED", "\n".join(lines), P_HIGH,
+                           "warning")
         return Message(f"{ctx.label} - {f.symbol} {side} opened", "\n".join(lines), P_DEFAULT, tag)
     if f.leg in EXIT_LEGS:
         t = ctx.closed.get(f.fill_id)
+        if t is None and ctx.pnl_unavailable:
+            side = "LONG" if f.side == "sell" else "SHORT"
+            return Message(f"{ctx.label} - {f.symbol} {side} exit fill ({f.leg}) - P&L unavailable",
+                           f"{core}\nround trips could not be rebuilt; check the dashboard\n{tail}",
+                           P_HIGH if f.leg == "stop" else P_DEFAULT, "grey_question")
         if t is None:
             side = "LONG" if f.side == "sell" else "SHORT"
             return Message(f"{ctx.label} - {f.symbol} {side} reduced ({f.leg})", f"{core}\n{tail}", P_DEFAULT,
                            "scissors")
         return _closed(f, t, ctx)
     return Message(f"{ctx.label} - {f.symbol} fill ({f.side})", f"{core}\n{tail}", P_DEFAULT, "grey_question")
+
+
+def _bracket(v: float | str) -> str:
+    return v if isinstance(v, str) else px(v)
 
 
 def _closed(f: FillEvent, t: dict[str, Any], ctx: Context) -> Message:
@@ -373,29 +434,36 @@ def summarize(db: sqlite3.Connection, cursor: Cursor, reader: DashboardReader, l
     a = anchor(db)
     fids: list[str] = []
     symbols: set[str] = set()
-    for fid, sym in db.execute(f"SELECT f.fill_id, f.symbol FROM fills f WHERE {_AFTER} AND "
-                               "(f.ts < ? OR (f.ts = ? AND f.fill_id <= ?))",
-                               (cursor.fill_ts, cursor.fill_ts, cursor.fill_id, a.fill_ts, a.fill_ts, a.fill_id)):
+    for fid, sym in db.execute("SELECT fill_id, symbol FROM fills WHERE rowid > ? AND rowid <= ? ORDER BY rowid",
+                               (cursor.fill_seq, a.fill_seq)):
         fids.append(fid)
         symbols.add(sym)
     modes = db.execute("SELECT to_mode, reason FROM mode_transitions WHERE id > ? AND id <= ? ORDER BY id",
                        (cursor.mode_id, a.mode_id)).fetchall()
     in_range = set(fids)
-    closed = [t for t in reader.closed_trades(db) if t.get("exit_fill_id") in in_range] if fids else []
+    trades = _closed_trades(reader, db) if fids else []
+    closed = [t for t in trades or [] if t.get("exit_fill_id") in in_range]
     lines = []
     if fids:
         lines.append(f"{len(fids)} fill{'s' if len(fids) != 1 else ''} on {', '.join(sorted(symbols))}")
+    if trades is None:
+        lines.append("P&L unavailable (round trips could not be rebuilt)")
+    stops = sum(1 for t in closed if t.get("exit_leg") == "stop")
     if closed:
         net = sum(float(t["net_pnl"]) for t in closed)
-        lines.append(f"{len(closed)} trade{'s' if len(closed) != 1 else ''} closed, net {money(net)}")
-    priority = P_DEFAULT
+        extra = f" ({stops} at the stop)" if stops else ""
+        lines.append(f"{len(closed)} trade{'s' if len(closed) != 1 else ''} closed{extra}, net {money(net)}")
+    priority = P_HIGH if stops else P_DEFAULT
     if modes:
         to = [m for m, _ in modes]
         lines.append(f"latest mode {to[-1]} ({one_line(modes[-1][1], 120)})")
         hit = sorted(set(to) & set(URGENT_MODES + HIGH_MODES) - {to[-1]})
         if hit:
             lines.append("also: " + ", ".join(hit))
-        priority = P_URGENT if set(to) & set(URGENT_MODES) else P_HIGH if set(to) & set(HIGH_MODES) else P_DEFAULT
+        if set(to) & set(URGENT_MODES):
+            priority = P_URGENT
+        elif set(to) & set(HIGH_MODES):
+            priority = P_HIGH
     lines.append("details on the dashboard")
     n = len(fids) + len(modes)
     return Message(f"{lbl} - {n} events while alerts were behind", "\n".join(lines), priority, "inbox_tray"), a
@@ -406,11 +474,14 @@ def render_watching(c: Cursor, lbl: str) -> Message:
     return Message(f"{lbl} - trade alerts on", f"watching from {since}", P_LOW, "eyes")
 
 
-def render_reanchored(c: Cursor, lbl: str) -> Message:
+AHEAD = "the saved position was ahead of the journal (restored from a backup?)"
+UNREADABLE = "the saved position could not be read; events since the last good one may have been skipped"
+
+
+def render_reanchored(c: Cursor, lbl: str, why: str = AHEAD) -> Message:
     since = f"after fill {c.fill_id} ({zts(c.fill_ts)})" if c.fill_id else "the start (no fills yet)"
-    return Message(f"{lbl} - journal changed, alerts re-anchored",
-                   f"the saved position was ahead of the journal (restored from a backup?)\nwatching from {since}",
-                   P_HIGH, "warning")
+    title = "journal changed" if why == AHEAD else "cursor lost"
+    return Message(f"{lbl} - {title}, alerts re-anchored", f"{why}\nwatching from {since}", P_HIGH, "warning")
 
 
 # ---------------------------------------------------------------- the polling loop
@@ -436,7 +507,9 @@ class Bot:
         self.sender = sender
         self.reader = DashboardReader(cfg.dash)
         self.cursor = Cursor.load(cfg.state_path)
+        self.cursor_lost = self.cursor is None and cfg.state_path.exists()     # corrupt, not a first start
         self.failures = 0
+        self.undelivered = 0
         self.note: str | None = None
 
     def _note(self, note: str | None) -> None:
@@ -445,13 +518,22 @@ class Bot:
         self.note = note
 
     def _send(self, m: Message) -> bool:
+        """True = move on (delivered, or refused for good and skipped); False = retry this event later."""
+        if self.undelivered:
+            m = replace(m, body=f"{m.body}\n({self.undelivered} earlier alert(s) refused by ntfy; "
+                                f"journalctl -u ta-tradebot)")
         res = self.sender(self.cfg.topic_url, self.cfg.token, m.title, m.body, m.priority, tags=m.tags,
                           log_prefix=LOG)
         if res == "rejected":
             _log("token rejected by ntfy (HTTP 401/403); stopping")
             raise _Stop(2)
+        if res == "invalid":                                    # retrying the same request can never succeed
+            self.undelivered += 1
+            _log(f"ntfy refused the message for good; skipped: {m.title}")
+            return True
         if res != "ok":
             return False
+        self.undelivered = 0
         _log(f"sent: {m.title}")
         return True
 
@@ -493,9 +575,11 @@ class Bot:
         lbl = label(db)
         if self.cursor is None:                                  # first start: no history replay (T3)
             a = anchor(db)
-            if not self._send(render_watching(a, lbl)):
+            msg = render_reanchored(a, lbl, UNREADABLE) if self.cursor_lost else render_watching(a, lbl)
+            if not self._send(msg):
                 return False
             self._commit(a)
+            self.cursor_lost = False
             return True
         if moved_backwards(db, self.cursor):
             a = anchor(db)

@@ -190,8 +190,7 @@ def test_burst_becomes_one_summary(populated: dict[str, Any]) -> None:
 def test_cursor_ahead_of_the_journal_re_anchors(populated: dict[str, Any]) -> None:
     root = populated["root"]
     t = tb()
-    t.Cursor(fill_ts="2027-01-01T00:00:00+00:00", fill_id="paper-00000099", mode_id=9).save(
-        root / "ops" / "tradebot.json")
+    t.Cursor(fill_seq=99, mode_id=9).save(root / "ops" / "tradebot.json")
     s = Sender()
     _run(root, s, polls=2)
     assert s.titles == ["PAPER - journal changed, alerts re-anchored"] and s.calls[0]["priority"] == "4"
@@ -249,3 +248,33 @@ def test_main_runs_and_never_prints_the_token(populated: dict[str, Any], capsys:
     assert TOKEN not in text and "tk_" not in text
     assert "ta-tradebot: watching http://127.0.0.1:8090/ta-trades" in text
     assert "ta-tradebot: sent: PAPER - ETH LONG opened" in text
+
+
+# ---------------------------------------------------------------- Phase-5 review fixes
+def test_a_message_ntfy_refuses_for_good_is_skipped_and_noted(populated: dict[str, Any]) -> None:
+    """Review M3: a permanent 4xx must not stall every later alert (a HALT included)."""
+    root = populated["root"]
+    _run(root, Sender(), polls=1)
+    _new_trade_entry(root, 20)
+    _new_trade_entry(root, 21)
+    s = Sender("invalid", "ok")
+    _run(root, s, polls=1)
+    assert [c["body"].splitlines()[-1] for c in s.calls] == [
+        "fill paper-00000020", "(1 earlier alert(s) refused by ntfy; journalctl -u ta-tradebot)"]
+    assert "fill paper-00000021" in s.calls[1]["body"]
+    assert _cursor(root) == _anchor(root)
+
+
+def test_a_bad_row_does_not_crash_the_loop(populated: dict[str, Any]) -> None:
+    import sqlite3
+
+    root = populated["root"]
+    _run(root, Sender(), polls=1)
+    raw = sqlite3.connect(root / "data" / "journal.sqlite3")
+    raw.execute("INSERT INTO fills VALUES ('paper-00000008', 'zz', 'BTC', '2026-12-05T05:00:00+00:00', 'not json')")
+    raw.commit()
+    raw.close()
+    _new_trade_entry(root)
+    s = Sender()
+    assert _run(root, s, polls=2) == 0
+    assert s.titles == ["PAPER - fill paper-00000008 unreadable", "PAPER - ETH LONG opened"]

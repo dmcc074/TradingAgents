@@ -178,7 +178,7 @@ def test_attention_raises_priority(populated: dict[str, Any]) -> None:
 # ---------------------------------------------------------------- import boundary
 def test_ops_import_boundary() -> None:
     dg()
-    allowed = ("src.dashboard.reader", "src.review.brier", "src.common", "src.ops.")   # src.ops.ntfy: specs/12 T1
+    allowed = ("src.dashboard.reader", "src.review.brier", "src.common", "src.ops.ntfy")   # specs/12 T1
     for path in (ROOT / "src" / "ops").rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             names = ([a.name for a in node.names] if isinstance(node, ast.Import)

@@ -4,8 +4,9 @@ Stdlib only. The rules both callers rely on:
 - the server URL is loopback http (the local ntfy) or https; nothing else is accepted;
 - the token travels only as ``Authorization: Bearer`` to that URL. Redirects are never followed and proxies from
   the environment are ignored, so it can never be carried to another host;
-- 401/403 is reported as ``"rejected"`` (a revoked token: a long-running caller should stop and alert), every other
-  failure as ``"failed"`` (retry later);
+- 401/403 is reported as ``"rejected"`` (a revoked token: a long-running caller should stop and alert); any other
+  4xx except 408/429 as ``"invalid"`` (this exact request can never succeed: skip it); every other failure as
+  ``"failed"`` (retry later);
 - the token is never printed. Failures are logged as an HTTP status or an exception TYPE only.
 """
 
@@ -18,7 +19,7 @@ import urllib.request
 from typing import Literal
 from urllib.parse import urlsplit
 
-SendResult = Literal["ok", "rejected", "failed"]
+SendResult = Literal["ok", "rejected", "invalid", "failed"]
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
 SEND_TIMEOUT_S = 15
@@ -34,6 +35,8 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirec
 
 def check_url(url: str) -> str:
     parts = urlsplit(url)
+    if parts.username is not None or parts.password is not None:     # credentials in a URL end up in logs
+        raise ValueError("TA_NTFY_URL must not contain credentials (the token goes in its own variable)")
     if (parts.scheme == "https" and parts.hostname) or (parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS):
         return url.rstrip("/")
     raise ValueError("TA_NTFY_URL must be http://127.0.0.1, http://localhost or https://")
@@ -56,7 +59,9 @@ def publish(topic_url: str, token: str, title: str, text: str, priority: str, *,
     except urllib.error.HTTPError as exc:
         exc.close()
         print(f"{log_prefix}: send failed: HTTP {exc.code}")
-        return "rejected" if exc.code in (401, 403) else "failed"
+        if exc.code in (401, 403):
+            return "rejected"
+        return "invalid" if 400 <= exc.code < 500 and exc.code not in (408, 429) else "failed"
     except (OSError, ValueError, http.client.HTTPException) as exc:
         print(f"{log_prefix}: send failed: {type(exc).__name__}")
     return "failed"

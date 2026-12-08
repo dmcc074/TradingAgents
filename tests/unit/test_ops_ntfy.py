@@ -77,7 +77,8 @@ def test_check_url_accepts_loopback_http_and_https(url: str, expected: str) -> N
     assert nt().check_url(url) == expected
 
 
-@pytest.mark.parametrize("url", ["http://example.com", "http://10.0.0.5:8090", "ftp://127.0.0.1", "", "https://"])
+@pytest.mark.parametrize("url", ["http://example.com", "http://10.0.0.5:8090", "ftp://127.0.0.1", "", "https://",
+                                 "https://user:pass@box.tailnet.ts.net", "http://tk_x@127.0.0.1:8090"])
 def test_check_url_rejects_everything_else(url: str) -> None:
     with pytest.raises(ValueError):
         nt().check_url(url)
@@ -115,7 +116,13 @@ def test_publish_reports_auth_failure_as_rejected(server: _Server, status: int) 
     assert nt().publish(f"{server.url}/ta-trades", TOKEN, "t", "b", "3") == "rejected"
 
 
-@pytest.mark.parametrize("status", [429, 500, 502])
+@pytest.mark.parametrize("status", [400, 404, 413])
+def test_publish_reports_a_permanent_client_error_as_invalid(server: _Server, status: int) -> None:
+    server.status = status
+    assert nt().publish(f"{server.url}/ta-trades", TOKEN, "t", "b", "3") == "invalid"
+
+
+@pytest.mark.parametrize("status", [408, 429, 500, 502])
 def test_publish_reports_other_http_errors_as_failed(server: _Server, status: int) -> None:
     server.status = status
     assert nt().publish(f"{server.url}/ta-trades", TOKEN, "t", "b", "3") == "failed"

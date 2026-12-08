@@ -27,14 +27,18 @@ Import rules (AST tests, extending W5's `src/ops/` rule): `src/ops/tradebot.py` 
 Every poll opens `connect_ro(journal)`, runs the queries below and closes it, so it never holds a long read
 transaction against the trader's WAL.
 
-- **New fills** after the cursor, oldest first, at most `BURST_MAX + 1` rows:
-  `SELECT f.fill_id, f.ts, f.json, o.leg, o.decision_id, o.json FROM fills f LEFT JOIN orders o
-   ON o.client_order_id = f.client_order_id WHERE (f.ts, f.fill_id) > (?, ?) ORDER BY f.ts, f.fill_id LIMIT ?`.
-  The cursor is `(ts, fill_id)`, not `rowid`: the fills table has a TEXT primary key, so its implicit rowid is not
-  guaranteed stable across `VACUUM`. Paper fill ids are `paper-%08d` and fill timestamps come from the trader's
-  clock, so `(ts, fill_id)` is a total order that only grows.
-- **Bracket prices** for an entry: `SELECT leg, json FROM orders WHERE decision_id = ? AND leg IN ('stop','tp')`.
-  These give `trigger_px` (stop) and `limit_px` (tp).
+- **New fills** after the cursor, in journal insertion order, at most `BURST_MAX + 1` rows:
+  `SELECT f.rowid, … FROM fills f LEFT JOIN orders o … WHERE f.rowid > ? ORDER BY f.rowid LIMIT ?`.
+  The cursor is `(fill_seq = rowid, mode_id)`. *Revised at Phase 5 (review M1):* the plan first used `(ts, fill_id)`,
+  but fill timestamps are the trader's wall clock, so a clock stepped backwards would hide a fill behind the cursor
+  for ever. Insertion order does not depend on the clock. Nothing VACUUMs the journal; if something did and
+  renumbered rows, the cursor would sit ahead of the journal and the loud re-anchor fires. Fills and mode changes are
+  interleaved by time for reading, but each table keeps its own commit order (a merge, not a sort), so a failed send
+  part-way through a batch never leaves a lower-numbered event behind the cursor.
+- **Bracket prices** for an entry: `SELECT leg, status, json FROM orders WHERE decision_id = ? AND leg IN
+  ('stop','tp')`. These give `trigger_px` (stop) and `limit_px` (tp). A row with status `rejected` (a failed submit,
+  journaled with the same leg) is shown as `stop REJECTED` and makes the alert high priority, never as a price
+  (review M2).
 - **Signal**: `SELECT source, confidence FROM decisions WHERE decision_id = ?`.
 - **Mode events** after the cursor: `SELECT id, ts, from_mode, to_mode, reason FROM mode_transitions WHERE id > ?
   ORDER BY id LIMIT ?`. Here `id` is an `INTEGER PRIMARY KEY` and stable.
@@ -124,7 +128,11 @@ I/O shell (injected for tests: `sender`, `clock`, `sleep`):
 |---|---|---|
 | ntfy down / tailnet down | No alerts. Trading unaffected (T1). | Cursor held, backoff, burst summary on recovery. `ta-alert@` still fires on unit failure via its own path. |
 | Token revoked | No alerts. | Exit 2 → unit stops → `OnFailure` alert. |
-| Notifier crash loop | No alerts. | systemd restarts. `OnFailure` alerts when it gives up. Trading unaffected. |
+| Notifier crash loop | No alerts. | systemd restarts after 30 s; `StartLimitBurst=3` in 30 min turns a loop into a failed unit, which fires `OnFailure` (review I1). Trading unaffected. |
+| Unparseable fill row | One fill's details lost. | Sent as "fill <id> unreadable" (high) and skipped; never raises, never blocks the queue (review I1). |
+| Round trips cannot be rebuilt | No exit P&L. | Exit alerts say "P&L unavailable" instead of guessing. |
+| ntfy refuses a message for good (4xx other than 401/403/408/429) | That one alert. | Skipped, logged, and noted in the next delivered message, so it cannot stall later alerts such as a HALT (review M3). |
+| Cursor file corrupt | Events since the last good cursor may be skipped. | High-priority "cursor lost, alerts re-anchored", not the quiet first-start line (review M5). |
 | Trader writes a fill while we read | None. | SQLite WAL snapshot isolation. The next poll picks up anything newer. |
 | Journal restored from backup | Cursor ahead of data. | Re-anchor + "journal changed" message, no replay flood. |
 | Account reset (`--reset-state`) | Old fills fall outside the new epoch. | Fills still alert by cursor. Exit P&L comes from the snapshot, which already respects the epoch. |
@@ -204,6 +212,20 @@ I/O shell (injected for tests: `sender`, `clock`, `sleep`):
   - the next paper fill arrives on the phone within ~10 s with the PAPER label;
   - `systemctl stop ntfy` for a minute queues alerts, and they are delivered (or summarised) after restart;
   - `systemctl restart ta-tradebot` does not replay old fills.
+
+## 2a. Phase 5 review outcome (2026-12-08)
+
+`code-reviewer` + own pass over `c94d37c..f41ff86`. No Critical. Fixed: I1 (crash loop without alert; bad rows),
+M1 (clock step could hide a fill → insertion-order cursor), M2 (rejected stop shown as protection), M3 (permanent 4xx
+stalled the queue), M4 (backlog summary ignored stop-outs), M5 (corrupt cursor re-anchored quietly), M6 (credentials
+in `TA_NTFY_URL` would be logged → rejected), M7 (digest allowlist narrowed to `src.ops.ntfy`). Each fix has a test
+that fails without it. Not taken: "nothing in `src/` imports `src.ops`" is already enforced
+(`tests/unit/test_ops_digest.py`). Accepted: the AST write test counts `open` calls rather than proving the target is
+the state path (the systemd sandbox enforces the same thing).
+Pre-existing, outside W8 and not changed here: **P1**: after `--reset-state` a fresh paper account reuses fill ids
+from `paper-00000001` and `INSERT OR REPLACE` overwrites the old account's fill rows (`state_store.load_and_restore`
+returns before `min_fill_seq` is applied). W8 is unaffected (insertion-order cursor, epoch-filtered P&L), but audit
+history is lost. Needs its own fix in the trader.
 
 ## 3. Estimate
 

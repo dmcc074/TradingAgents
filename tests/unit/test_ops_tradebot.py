@@ -46,7 +46,7 @@ def db(populated: dict[str, Any]) -> Iterator[sqlite3.Connection]:
 
 
 def _start(t) -> Any:
-    return t.Cursor(fill_ts="", fill_id="", mode_id=0)
+    return t.START
 
 
 def _messages(root: Path, db: sqlite3.Connection) -> dict[str, Any]:
@@ -89,14 +89,16 @@ def test_config_never_shows_the_token(root: Path) -> None:
 def test_cursor_round_trip_is_atomic(tmp_path: Path) -> None:
     t = tb()
     path = tmp_path / "ops" / "tradebot.json"
-    c = t.Cursor(fill_ts="2026-12-05T01:00:00+00:00", fill_id="paper-00000002", mode_id=3)
+    c = t.Cursor(fill_seq=2, mode_id=3, fill_id="paper-00000002", fill_ts="2026-12-05T01:00:00+00:00")
     c.save(path)
     assert t.Cursor.load(path) == c
     assert [p.name for p in path.parent.iterdir()] == ["tradebot.json"]          # no .tmp left behind
 
 
-@pytest.mark.parametrize("content", [None, "{not json", "[]", '{"fill_ts": 1, "fill_id": "x", "mode_id": 0}',
-                                     '{"fill_ts": "", "fill_id": "", "mode_id": "0"}', '{"fill_ts": ""}'])
+@pytest.mark.parametrize("content", [None, "{not json", "[]", '{"fill_seq": "1", "mode_id": 0}',
+                                     '{"fill_seq": 1, "mode_id": -1}', '{"fill_seq": true, "mode_id": 0}',
+                                     '{"fill_seq": 1, "mode_id": 0, "fill_id": 7}', '{"mode_id": 0}',
+                                     '{"fill_ts": "", "fill_id": "", "mode_id": 0}'])
 def test_missing_or_corrupt_cursor_loads_as_none(tmp_path: Path, content: str | None) -> None:
     path = tmp_path / "tradebot.json"
     if content is not None:
@@ -120,7 +122,7 @@ def test_pending_returns_everything_after_the_start_in_order(db: sqlite3.Connect
 def test_pending_skips_everything_at_or_before_the_cursor(db: sqlite3.Connection) -> None:
     t = tb()
     f4 = t.pending(db, _start(t), limit=20).fills[3]
-    b = t.pending(db, t.Cursor(fill_ts=f4.ts, fill_id=f4.fill_id, mode_id=1), limit=20)
+    b = t.pending(db, t.Cursor(fill_seq=f4.seq, mode_id=1), limit=20)
     assert [f.fill_id for f in b.fills] == ["paper-00000005", "paper-00000006", "paper-00000007"]
     assert b.modes == []
 
@@ -131,23 +133,52 @@ def test_pending_flags_a_burst(db: sqlite3.Connection) -> None:
     assert t.pending(db, _start(t), limit=7).truncated is True
 
 
-def test_equal_timestamps_are_ordered_by_fill_id(root: Path) -> None:
+def test_a_clock_stepped_backwards_cannot_hide_a_fill(root: Path) -> None:
+    """Review M1: fills are keyed by journal insertion order, never by the trader's wall clock."""
     from src.dashboard.reader import connect_ro
 
     t = tb()
     j = open_journal(root)
-    ts = DAY0 + timedelta(hours=1)
-    fill(j, 9, "x9", "BTC", "buy", 0.1, 50_000.0, ts)
-    fill(j, 8, "x8", "BTC", "buy", 0.1, 50_000.0, ts)
+    fill(j, 1, "a", "BTC", "buy", 0.1, 50_000.0, DAY0 + timedelta(hours=2))
     j.close_sync()
     conn = connect_ro(root / "data" / "journal.sqlite3")
     try:
-        first, second = t.pending(conn, _start(t), limit=10).fills
-        assert (first.fill_id, second.fill_id) == ("paper-00000008", "paper-00000009")
-        rest = t.pending(conn, t.Cursor(fill_ts=first.ts, fill_id=first.fill_id, mode_id=0), limit=10).fills
-        assert [f.fill_id for f in rest] == ["paper-00000009"]
+        (first,) = t.pending(conn, _start(t), limit=10).fills
+        cur = _start(t).advance(first)                                   # sent; the cursor moves past it
     finally:
         conn.close()
+    j = open_journal(root)
+    fill(j, 2, "b", "BTC", "sell", 0.1, 50_000.0, DAY0 + timedelta(hours=1))   # the clock stepped back an hour
+    j.close_sync()
+    conn = connect_ro(root / "data" / "journal.sqlite3")
+    try:
+        assert [f.fill_id for f in t.pending(conn, cur, limit=10).fills] == ["paper-00000002"]
+        assert t.moved_backwards(conn, cur) is False
+    finally:
+        conn.close()
+
+
+def test_events_keep_each_tables_commit_order(root: Path) -> None:
+    """Interleaving by time must never put a later-numbered fill before an earlier one (a merge, not a sort), or a
+    failed send part-way through a batch could leave a lower-numbered event behind the cursor."""
+    from src.dashboard.reader import connect_ro
+
+    t = tb()
+    j = open_journal(root)
+    fill(j, 1, "a", "BTC", "buy", 0.1, 50_000.0, DAY0 + timedelta(minutes=5))
+    fill(j, 2, "b", "BTC", "buy", 0.1, 50_000.0, DAY0 + timedelta(minutes=1))   # out of time order
+    j.write(ModeTransition(ts=DAY0 + timedelta(minutes=9), from_mode=Mode.PAPER_RUNNING, to_mode=Mode.HALTED,
+                           reason="x"))
+    j.write(ModeTransition(ts=DAY0 + timedelta(minutes=2), from_mode=Mode.HALTED, to_mode=Mode.HALTED, reason="y"))
+    j.close_sync()
+    conn = connect_ro(root / "data" / "journal.sqlite3")
+    try:
+        evs = t.pending(conn, _start(t), limit=10).events()
+    finally:
+        conn.close()
+    fills = [e.fill_id for e in evs if isinstance(e, t.FillEvent)]
+    modes = [e.id for e in evs if isinstance(e, t.ModeEvent)]
+    assert fills == ["paper-00000001", "paper-00000002"] and modes == [1, 2]
 
 
 def test_events_interleave_fills_and_modes_by_time(root: Path) -> None:
@@ -181,7 +212,7 @@ def test_cursor_advances_past_each_kind_of_event(db: sqlite3.Connection) -> None
 def test_anchor_is_the_newest_event(db: sqlite3.Connection, root: Path) -> None:
     t = tb()
     a = t.anchor(db)
-    assert (a.fill_id, a.mode_id) == ("paper-00000007", 1)
+    assert (a.fill_seq, a.fill_id, a.mode_id) == (7, "paper-00000007", 1)
     assert a.fill_ts == (DAY0 + timedelta(hours=3, minutes=40)).isoformat()
 
 
@@ -201,9 +232,8 @@ def test_moved_backwards_detects_a_restored_journal(db: sqlite3.Connection) -> N
     t = tb()
     a = t.anchor(db)
     assert t.moved_backwards(db, a) is False and t.moved_backwards(db, _start(t)) is False
-    assert t.moved_backwards(db, t.Cursor(fill_ts="2027-01-01T00:00:00+00:00", fill_id="paper-00000099",
-                                          mode_id=1)) is True
-    assert t.moved_backwards(db, t.Cursor(fill_ts=a.fill_ts, fill_id=a.fill_id, mode_id=5)) is True
+    assert t.moved_backwards(db, t.Cursor(fill_seq=99, mode_id=1)) is True
+    assert t.moved_backwards(db, t.Cursor(fill_seq=a.fill_seq, mode_id=5)) is True
 
 
 # ---------------------------------------------------------------- PAPER / LIVE label (T6)
@@ -371,16 +401,16 @@ def test_summary_replaces_a_burst_and_jumps_to_the_anchor(db: sqlite3.Connection
     assert cur == t.anchor(db)
     assert msg.title == "PAPER - 8 events while alerts were behind"
     assert "7 fills on BTC, ETH" in msg.body
-    assert "3 trades closed, net -$174.88" in msg.body
-    assert "latest mode PAPER_RUNNING" in msg.body and msg.priority == "3"
+    assert "3 trades closed (1 at the stop), net -$174.88" in msg.body
+    assert "latest mode PAPER_RUNNING" in msg.body
+    assert msg.priority == "4"                                   # review M4: a stop-out in the backlog is high
     assert msg.title.isascii() and len(msg.body.encode("utf-8")) <= 1024
 
 
 def test_summary_counts_only_events_after_the_cursor(db: sqlite3.Connection, populated: dict[str, Any]) -> None:
     t = tb()
     f4 = t.pending(db, _start(t), limit=20).fills[3]
-    msg, _ = t.summarize(db, t.Cursor(fill_ts=f4.ts, fill_id=f4.fill_id, mode_id=1),
-                         make_reader(populated["root"]), "PAPER")
+    msg, _ = t.summarize(db, t.Cursor(fill_seq=f4.seq, mode_id=1), make_reader(populated["root"]), "PAPER")
     assert msg.title == "PAPER - 3 events while alerts were behind"
     assert "3 fills on BTC" in msg.body and "1 trade closed, net -$85.60" in msg.body
     assert "latest mode" not in msg.body
@@ -417,7 +447,7 @@ def test_held(secs: int, s: str) -> None:
 
 def test_watching_and_reanchored_lines() -> None:
     t = tb()
-    a = t.Cursor(fill_ts="2026-12-05T03:40:00+00:00", fill_id="paper-00000007", mode_id=1)
+    a = t.Cursor(fill_seq=7, mode_id=1, fill_id="paper-00000007", fill_ts="2026-12-05T03:40:00+00:00")
     w, r = t.render_watching(a, "PAPER"), t.render_reanchored(a, "PAPER")
     assert w.title == "PAPER - trade alerts on" and "2026-12-05 03:40:00Z" in w.body
     assert r.title == "PAPER - journal changed, alerts re-anchored" and r.priority == "4"
@@ -432,3 +462,84 @@ def test_module_writes_nothing_but_its_cursor() -> None:
     names = {(c.func.attr if isinstance(c.func, ast.Attribute) else getattr(c.func, "id", "")) for c in calls}
     assert not names & {"unlink", "remove", "rmdir", "rename", "write_bytes", "touch", "rmtree"}
     assert sum(1 for c in calls if getattr(c.func, "id", "") == "open") == 1                 # the cursor tmp file
+
+
+# ---------------------------------------------------------------- Phase-5 review fixes
+def _raw_journal(root: Path) -> sqlite3.Connection:
+    return sqlite3.connect(root / "data" / "journal.sqlite3")
+
+
+def test_a_rejected_stop_is_never_shown_as_protection(root: Path) -> None:
+    """Review M2: a failed submit is journaled with leg 'stop' and status 'rejected'."""
+    from src.dashboard.reader import connect_ro
+
+    t = tb()
+    j = open_journal(root)
+    did = uuid4()
+    j.write(make_decision(decision_id=did, symbol="BTC", as_of_ts=DAY0, decision_ts=DAY0))
+    order(j, "e", did, "BTC", "entry", "buy", 0.1)
+    j.record_order("s", did, "stop", "rejected", {"leg": "stop", "trigger_px": 49_000.0, "error": "Timeout()"})
+    order(j, "tp", did, "BTC", "tp", "sell", 0.1, limit=52_000.0)
+    fill(j, 1, "e", "BTC", "buy", 0.1, 50_000.0, DAY0 + timedelta(seconds=1))
+    j.close_sync()
+    conn = connect_ro(root / "data" / "journal.sqlite3")
+    try:
+        b = t.pending(conn, _start(t), limit=10)
+        m = t.render_fill(b.fills[0], t.build_context(conn, make_reader(root), b.fills, "PAPER"))
+    finally:
+        conn.close()
+    assert m.title == "PAPER - BTC LONG opened - STOP REJECTED" and m.priority == "4"
+    assert "stop REJECTED" in m.body and "49,000" not in m.body and "TP 52,000.00" in m.body
+
+
+def test_an_unparseable_fill_row_is_sent_as_unreadable(populated: dict[str, Any]) -> None:
+    """Review I1: one bad row never raises and never blocks the queue."""
+    from src.dashboard.reader import connect_ro
+
+    t = tb()
+    root = populated["root"]
+    raw = _raw_journal(root)
+    raw.execute("INSERT INTO fills VALUES ('paper-00000008', 'zz', 'BTC', '2026-12-05T05:00:00+00:00', '{\"x\": 1}')")
+    raw.commit()
+    raw.close()
+    conn = connect_ro(root / "data" / "journal.sqlite3")
+    try:
+        b = t.pending(conn, t.Cursor(fill_seq=7, mode_id=1), limit=10)
+        (bad,) = b.fills
+        m = t.render_fill(bad, t.build_context(conn, make_reader(root), b.fills, "PAPER"))
+    finally:
+        conn.close()
+    assert bad.readable is False and m.title == "PAPER - fill paper-00000008 unreadable" and m.priority == "4"
+
+
+def test_exits_without_round_trips_say_pnl_unavailable(db: sqlite3.Connection, populated: dict[str, Any],
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    t = tb()
+    reader = make_reader(populated["root"])
+
+    def boom(_db: Any) -> Any:
+        raise KeyError("net_pnl")
+    monkeypatch.setattr(reader, "closed_trades", boom)
+    b = t.pending(db, _start(t), limit=50)
+    ctx = t.build_context(db, reader, b.fills, "PAPER")
+    m = {f.fill_id: t.render_fill(f, ctx) for f in b.fills}
+    assert m["paper-00000004"].title == "PAPER - ETH SHORT exit fill (stop) - P&L unavailable"
+    assert m["paper-00000004"].priority == "4"
+    msg, _ = t.summarize(db, _start(t), reader, "PAPER")
+    assert "P&L unavailable" in msg.body
+
+
+def test_corrupt_cursor_file_is_reported_loudly(populated: dict[str, Any]) -> None:
+    """Review M5: a cursor that existed but cannot be read is not a quiet first start."""
+    t = tb()
+    root = populated["root"]
+    (root / "ops").mkdir()
+    (root / "ops" / "tradebot.json").write_text("{garbage", encoding="utf-8")
+    sent: list[tuple[str, str]] = []
+
+    def sender(url: str, token: str, title: str, body: str, priority: str, **_: Any) -> str:
+        sent.append((title, priority))
+        return "ok"
+    cfg = t.Config.from_env(_env(root), root)
+    assert t.run(cfg, sender=sender, sleep=lambda s: None, max_polls=2) == 0
+    assert sent == [("PAPER - cursor lost, alerts re-anchored", "4")]

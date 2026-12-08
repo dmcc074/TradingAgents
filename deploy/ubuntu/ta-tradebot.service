@@ -8,6 +8,10 @@ Wants=network-online.target
 # because systemd skips OnFailure= while auto-restarting, and these need a human. Fix the cause, then:
 # sudo systemctl restart ta-tradebot. Unexpected crashes restart after 30 s.
 OnFailure=ta-alert@%n.service
+# A crash (exit 1) restarts after 30 s; 3 starts within 30 min means a crash loop: the unit then enters failed
+# (start-limit-hit), which fires OnFailure= instead of restarting silently for ever (review I1).
+StartLimitIntervalSec=1800
+StartLimitBurst=3
 
 [Service]
 Type=simple
