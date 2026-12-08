@@ -6,8 +6,10 @@ Paper only. Live is unreachable in this build (no live venue adapter; `live_guar
    `sudo useradd --system --home /opt/tradingagents ta && sudo mkdir -p /var/lib/tradingagents /etc/tradingagents`
 2. Install the code at `/opt/tradingagents`, then run `uv sync --frozen` there. Normal CA verification is used;
    never disable TLS verification.
-3. Create `/etc/tradingagents/trader.env` (mode 0600, owner `ta`) from `.env.example`, using absolute
-   `TA_DATA_DIR` and `KILL_SWITCH_PATH` under `/var/lib/tradingagents`.
+3. Create `/etc/tradingagents/trader.env` (mode 0600, owner `ta`) from `.env.example`, replacing the relative dev defaults with absolute
+   `TA_DATA_DIR=/var/lib/tradingagents/data` and `KILL_SWITCH_PATH=/var/lib/tradingagents/KILL_SWITCH`. The relative
+   defaults resolve inside `/opt/tradingagents`, which the units see as read-only: the trader then refuses to start
+   (exit 2, "data dir ... is not writable"), and a phone `/kill` would write a file the trader never reads.
 4. Make sure the clock is synchronised: `timedatectl set-ntp true`. Preflight degrades the trader when skew
    exceeds 500 ms.
 5. Install and start the units:
@@ -38,10 +40,20 @@ These need only the system `python3` (stdlib) and read optional settings from `/
 
 - **Failure alerts.** `ta-trader`, `ta-recorder`, `ta-nightly`, `ta-backup` and `ta-retention` have
   `OnFailure=ta-alert@%n.service`. When a unit enters the *failed* state, the alert posts the unit name, its exit
-  status and the last 20 log lines to `ALERT_WEBHOOK_URL` (https only). With no URL set, it sends nothing. That
+  status and the last 20 log lines to `ALERT_WEBHOOK_URL` (https only) and/or, with `TA_ALERT_TOKEN` set, to the
+  local ntfy topic `ta-ops` at high priority (recipe below). With neither set, it sends nothing. That
   covers trader exits 1/2/3 (HALT, REFUSED, live refused), which systemd does not restart. Crashes that systemd
   restarts by itself do not alert, and the recorder (`Restart=always`) alerts only if systemd gives up on it. Watch
   for those with `--status` / the dashboard. Test: `sudo systemctl start ta-alert@ta-nightly.service.service`.
+
+  Failure alerts to the phone (specs/18; needs the ntfy server from "Phone kill + daily digest" below). The `ta-alert`
+  user's password is never used: it authenticates with its token only.
+
+      sudo NTFY_PASSWORD="$(openssl rand -hex 24)" ntfy user add ta-alert
+      sudo ntfy access ta-alert ta-ops wo             # it may only WRITE the ops topic the phone already reads
+      T=$(sudo ntfy token add --label=alert ta-alert | grep -o 'tk_[A-Za-z0-9]*') && echo "TA_ALERT_TOKEN=$T" | sudo tee -a /etc/tradingagents/ops.env >/dev/null && unset T
+      sudo systemctl start ta-alert@ta-nightly.service.service    # test: "ta-nightly.service FAILED" on the phone
+      journalctl -u 'ta-alert@*' -n 3 --no-pager                  # "ntfy topic ta-ops sent (HTTP 200)"
 - **Journal backups.** `ta-backup.timer` runs at 01:15 UTC. It makes an online SQLite backup of `journal.sqlite3`
   (safe while the trader writes), checks it with `PRAGMA integrity_check`, and keeps `TA_BACKUP_KEEP` (default 14)
   copies in `/var/lib/tradingagents/backups/`. That is the same disk; copy them off the box for real protection.

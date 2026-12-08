@@ -461,3 +461,21 @@ def test_readme_and_runbook_document_w8() -> None:
     # the phone only READS ta-trades; nothing on the server subscribes to it (output only)
     assert "ntfy access phone ta-trades rw" not in readme + runbook
     assert "ta-trades" in runbook and "### C4. Trade alerts" in runbook
+
+
+# ---------------------------------------------------------------- specs/18 D (T4): docs
+def test_readme_documents_the_alert_ntfy_channel() -> None:
+    readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
+    assert "TA_ALERT_TOKEN" in readme
+    assert "ntfy access ta-alert ta-ops wo" in readme             # write-only on its topic, nothing else
+    assert "ntfy token add --label=alert ta-alert" in readme
+
+
+def test_relative_paths_are_marked_dev_only() -> None:
+    root = DEPLOY.parents[1]
+    example = (root / ".env.example").read_text(encoding="utf-8")
+    assert "dev PC only" in example and "/var/lib/tradingagents" in example
+    readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
+    step3 = next(line for line in readme.splitlines() if line.startswith("3. Create `/etc/tradingagents/trader.env`"))
+    assert "absolute" in step3
+    assert "read-only" in readme and "refuses to start" in readme
