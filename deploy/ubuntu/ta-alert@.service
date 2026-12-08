@@ -1,7 +1,8 @@
 [Unit]
 Description=TradingAgents failure alert for %i
 # Triggered by OnFailure=ta-alert@%n.service in ta-trader / ta-recorder / ta-nightly. Does nothing until
-# ALERT_WEBHOOK_URL is set in /etc/tradingagents/ops.env.
+# ALERT_WEBHOOK_URL and/or TA_ALERT_TOKEN (local ntfy, topic ta-ops) is set in /etc/tradingagents/ops.env.
+# Network is not restricted on purpose (specs/18 D3): the https webhook is the route if the box's ntfy is down.
 
 [Service]
 Type=oneshot
