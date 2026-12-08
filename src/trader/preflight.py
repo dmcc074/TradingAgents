@@ -6,9 +6,10 @@ but live is unreachable in this build anyway.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from typesafe_sdk.constants import DEFAULT_BASE_URL as JEV_URL
 
@@ -20,6 +21,9 @@ from src.risk.limits import load_risk_limits
 
 INFO_URL = "https://api.hyperliquid.xyz/info"
 MAX_SKEW_MS = 500
+SKEW_SAMPLES = 7        # specs/18 D1: minimum of 7 l2Book samples
+SKEW_MIN_OK = 4         # fewer good samples → raise (fail closed)
+SKEW_GAP_S = 0.5        # spacing, so samples see different book updates
 
 
 @dataclass(frozen=True)
@@ -55,18 +59,46 @@ def apply_preflight_warnings(pipeline: Any, report: PreflightReport) -> None:
         pipeline.degrade("preflight", "warnings: " + ", ".join(c.name for c in other))
 
 
-async def measure_clock_skew_ms(info_url: str = INFO_URL, coin: str = "BTC") -> float:
-    """Local clock minus exchange clock (ms), using the l2Book 'time' and half the round trip."""
+async def measure_clock_skew_ms(info_url: str = INFO_URL, coin: str = "BTC", *, samples: int = SKEW_SAMPLES,
+                                min_ok: int = SKEW_MIN_OK, gap_s: float = SKEW_GAP_S,
+                                post: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
+                                now: Callable[[], float] = time.time,
+                                sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep) -> float:
+    """Local clock minus exchange clock (ms): the minimum over ``samples`` l2Book requests (specs/18 A).
+
+    Each sample is local mid-round-trip minus the book's ``time``. That time is the last book update and is never
+    in the future, so a single sample reads ahead by a few hundred ms even with a perfect clock. The minimum is
+    the estimate closest to the true offset. Fewer than ``min_ok`` good samples raises (fail closed)."""
+    async def run(do_post: Callable[[dict[str, Any]], Awaitable[Any]]) -> float:
+        skews: list[float] = []
+        last_err: Exception | None = None
+        for i in range(samples):
+            if i:
+                await sleep(gap_s)
+            try:
+                t0 = now()
+                body = await do_post({"type": "l2Book", "coin": coin})
+                t1 = now()
+                exch_ms = float(body["time"])
+            except Exception as exc:  # noqa: BLE001 - one bad sample is tolerated; too many fail closed below
+                last_err = exc
+                continue
+            skews.append((t0 + t1) / 2 * 1000 - exch_ms)
+        if len(skews) < min_ok:
+            raise RuntimeError(f"clock skew: only {len(skews)}/{samples} samples succeeded (last error: {last_err!r})")
+        return min(skews)
+
+    if post is not None:
+        return await run(post)
     import httpx
 
     async with httpx.AsyncClient(timeout=5.0, verify=True) as client:
-        t0 = time.time()
-        r = await client.post(info_url, json={"type": "l2Book", "coin": coin})
-        t1 = time.time()
-        r.raise_for_status()
-        exch_ms = float(r.json()["time"])
-    local_mid_ms = (t0 + t1) / 2 * 1000
-    return local_mid_ms - exch_ms
+        async def http_post(payload: dict[str, Any]) -> Any:
+            r = await client.post(info_url, json=payload)
+            r.raise_for_status()
+            return r.json()
+
+        return await run(http_post)
 
 
 async def run_preflight(settings: Settings, *, jev_client: Any | None = None, network: bool = True) -> PreflightReport:
@@ -104,7 +136,7 @@ async def run_preflight(settings: Settings, *, jev_client: Any | None = None, ne
         try:
             skew = await measure_clock_skew_ms()
             ok = abs(skew) <= MAX_SKEW_MS
-            checks.append(Check("clock_skew", ok, f"local - exchange = {skew:+.0f} ms"
+            checks.append(Check("clock_skew", ok, f"local - exchange = {skew:+.0f} ms (min of {SKEW_SAMPLES} samples)"
                                 + ("" if ok else " (> 500 ms: resync the system clock; trader runs DEGRADED "
                                                   "until the periodic check sees it fixed)")))
         except Exception as exc:  # noqa: BLE001

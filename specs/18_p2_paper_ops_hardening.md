@@ -71,7 +71,7 @@ ntfy user `ta-alert` with `wo` on `ta-ops` only. `ta-alert@.service` gains the s
 
 ---
 
-# Phases 2–3: Architecture + Implementation Plan (combined; awaiting Gate 2/3)
+# Phases 2–3: Architecture + Implementation Plan (combined; APPROVED at Gate 2/3, 2026-12-08)
 
 ## 6. Phase 2 findings (2026-12-08)
 
