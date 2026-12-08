@@ -134,6 +134,31 @@ the fallback.
 **Revoke** a lost phone: `sudo ntfy user del phone` (and remove the device from the tailnet). A `/kill` older than
 `TA_KILL_MAX_AGE_S` (10 min) is ignored, so a queued message cannot re-trip the switch after you cleared it.
 
+### Trade alerts (W8)
+
+Every paper entry and exit, and every trading mode change (HALTED, DEGRADED, REDUCE_ONLY, daily pause,
+started/resumed), goes to its own topic, `ta-trades` (specs/14). `ta-tradebot` reads the journal **read-only**
+through the dashboard's reader and writes only its cursor in `/var/lib/tradingagents/ops`. It is not tied to the
+trader: if it or ntfy stops, trading carries on, and the alerts wait in the journal until they can be sent. A first
+start sends one "trade alerts on" line and does not replay history. A backlog of more than 10 events arrives as one
+summary. Exit P&L is the dashboard's own arithmetic. Every message is labelled PAPER or LIVE from the trader's own
+mode record.
+
+    sudo ntfy user add ta-trades                        # token only; its password is never used
+    sudo ntfy access ta-trades ta-trades wo             # it may only WRITE its topic
+    sudo ntfy access phone ta-trades ro                 # the phone only reads it: the topic is output only
+    sudo ntfy token add --label=trades ta-trades        # → TA_TRADES_TOKEN in /etc/tradingagents/ops.env
+    sudoedit /etc/tradingagents/ops.env                 # add TA_TRADES_TOKEN (see ops.env.example for the other keys)
+    sudo cp deploy/ubuntu/ta-tradebot.service /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now ta-tradebot
+    journalctl -u ta-tradebot -n 5 --no-pager           # "watching http://127.0.0.1:8090/ta-trades every 5s …"
+
+On the phone, subscribe to `ta-trades` (PHONE_SETUP.md C4). If the unit stops with exit 2 (bad config, token
+rejected, or it cannot write its cursor) the failure alert fires. Fix the cause, then
+`sudo systemctl restart ta-tradebot`. To pause trade alerts without touching anything else:
+`sudo systemctl stop ta-tradebot`. On restart it sends what it missed, or a summary.
+
 ## Monitoring dashboard (optional, read-only)
 
 `deploy/dashboard.service` serves a read-only dashboard on `127.0.0.1:8080` (capped at `MemoryMax=64M`,

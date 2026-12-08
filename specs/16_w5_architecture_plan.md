@@ -1,6 +1,6 @@
-# 10 — W5 Operator Ops: Architecture + Implementation Plan (Phases 2–3 combined)
+# 16 — W5 Operator Ops: Architecture + Implementation Plan (Phases 2–3 combined)
 
-Status: **APPROVED at Gate 2/3 (2026-12-07).** Spec: `specs/09_w5_operator_ops.md` (approved 2026-12-07, D1–D4).
+Status: **APPROVED at Gate 2/3 (2026-12-07).** Renumbered 10 → 16 (2026-12-08): main has 10_r1. Spec: `specs/09_w5_operator_ops.md` (approved 2026-12-07, D1–D4).
 Phases 2 and 3 are combined because the work is small (two scripts, one pure function, unit files) and the
 architecture is mostly placement. Approval of this document covers both gates.
 Branch `w5/operator-ops`. Test-first per task (RED through `tests.conftest.impl` or a missing file, then green),

@@ -1,4 +1,4 @@
-"""Daily digest (src/ops/digest.py; specs/09 G1-G4, specs/10 T4).
+"""Daily digest (src/ops/digest.py; specs/09 G1-G4, specs/16 T4).
 
 Every figure comes from the dashboard's read-only snapshot (the same numbers the operator sees on the page) plus a
 30-day ECE; nothing is invented, missing data renders as "n/a (why)", the body stays under ntfy's 4 KiB message
@@ -178,7 +178,7 @@ def test_attention_raises_priority(populated: dict[str, Any]) -> None:
 # ---------------------------------------------------------------- import boundary
 def test_ops_import_boundary() -> None:
     dg()
-    allowed = ("src.dashboard.reader", "src.review.brier", "src.common")
+    allowed = ("src.dashboard.reader", "src.review.brier", "src.common", "src.ops.ntfy")   # specs/15 T1
     for path in (ROOT / "src" / "ops").rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             names = ([a.name for a in node.names] if isinstance(node, ast.Import)

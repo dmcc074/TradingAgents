@@ -1,4 +1,4 @@
-"""Trip-only phone kill listener (deploy/ubuntu/ta_killbot.py; specs/09 W5, specs/10 T2-T3).
+"""Trip-only phone kill listener (deploy/ubuntu/ta_killbot.py; specs/09 W5, specs/16 T2-T3).
 
 The listener may only ever CREATE the kill-switch file. These tests pin the command rules, the staleness guard,
 the idempotent trip (same file format as src.risk.kill_switch), the state file, and, statically, that the module

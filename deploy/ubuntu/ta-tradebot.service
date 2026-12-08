@@ -1,0 +1,53 @@
+[Unit]
+Description=TradingAgents trade alerts (every paper entry/exit and mode change to ntfy topic ta-trades; read-only)
+Documentation=file:///opt/tradingagents/specs/14_w8_trade_alerts.md
+After=network-online.target ntfy.service
+Wants=network-online.target
+# Never Requires=/BindsTo= the trader or ntfy: the notifier failing must not touch trading, and trading never waits
+# on it. Exit 2 = bad config, token rejected or cursor unsavable: it STOPS the unit (RestartPreventExitStatus)
+# because systemd skips OnFailure= while auto-restarting, and these need a human. Fix the cause, then:
+# sudo systemctl restart ta-tradebot. Unexpected crashes restart after 30 s.
+OnFailure=ta-alert@%n.service
+# A crash (exit 1) restarts after 30 s; 3 starts within 30 min means a crash loop: the unit then enters failed
+# (start-limit-hit), which fires OnFailure= instead of restarting silently for ever (review I1).
+StartLimitIntervalSec=1800
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=ta
+WorkingDirectory=/opt/tradingagents
+# Same paths as the dashboard and the digest: it reads the journal through the dashboard's read-only reader.
+Environment=TA_DATA_DIR=/var/lib/tradingagents/data
+Environment=KILL_SWITCH_PATH=/var/lib/tradingagents/KILL_SWITCH
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+# TA_TRADES_TOKEN, TA_NTFY_URL, TA_OPS_STATE_DIR (+ optional TA_TRADES_*). Never trader.env (Jev API key).
+# No token = nothing is sent (exit 0).
+EnvironmentFile=-/etc/tradingagents/ops.env
+ExecStart=/opt/tradingagents/.venv/bin/python -m src.ops.tradebot
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+Nice=10
+
+# ---- sandbox: read the journal, write only its cursor, reach localhost, nothing else ----
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadOnlyPaths=/var/lib/tradingagents
+# "-": if W5/W8 is not set up the dir may be missing; the unit must still start and exit 0 (no token = opt-out).
+ReadWritePaths=-/var/lib/tradingagents/ops
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressAllow=localhost
+IPAddressDeny=any
+CapabilityBoundingSet=
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

@@ -252,6 +252,46 @@ def test_trade_reconstruction_matches_the_portfolio_ledger(populated: dict[str, 
     assert s["account"]["equity"] == pytest.approx(pf.view().equity, abs=0.01)
 
 
+# W8 T2 (specs/15): each round trip names the fill that opened it and the fill that returned it to flat, so the
+# trade notifier can match an exit fill to its trade exactly.
+def test_rebuild_trades_records_opening_and_flattening_fill_ids() -> None:
+    _, reader = _modules()
+
+    def f(fid: str, side: str, qty: float, px: float, leg: str) -> dict[str, Any]:
+        return {"fill_id": fid, "symbol": "BTC", "side": side, "qty": qty, "price": px, "fee": 0.0,
+                "ts": "2026-12-05T01:00:00+00:00", "leg": leg, "decision_id": None}
+    trades = reader.rebuild_trades([
+        f("a1", "buy", 0.1, 100.0, "entry"), f("a2", "buy", 0.1, 101.0, "entry"),     # opened in two fills
+        f("a3", "sell", 0.1, 102.0, "exit"), f("a4", "sell", 0.1, 103.0, "tp"),        # closed in two fills
+        f("b1", "sell", 0.2, 104.0, "entry"), f("b2", "buy", 0.2, 103.0, "stop"),      # a short, one fill each
+    ], 0.0)
+    assert [(t["entry_fill_id"], t["exit_fill_id"]) for t in trades] == [("a1", "a4"), ("b1", "b2")]
+
+
+def test_rebuild_trades_without_fill_ids_records_none() -> None:
+    _, reader = _modules()
+    rows = [{"symbol": "BTC", "side": s, "qty": 1.0, "price": 100.0, "fee": 0.0, "ts": "2026-12-05T01:00:00+00:00"}
+            for s in ("buy", "sell")]
+    (t,) = reader.rebuild_trades(rows, 0.0)
+    assert t["entry_fill_id"] is None and t["exit_fill_id"] is None
+
+
+def test_closed_trades_carry_fill_ids_and_match_the_page(populated: dict[str, Any]) -> None:
+    _, reader = _modules()
+    r = make_reader(populated["root"])
+    db = reader.connect_ro(r.cfg.journal_path)
+    try:
+        t1, t2, t3 = r.closed_trades(db)                                             # oldest first
+    finally:
+        db.close()
+    page = r.snapshot()
+    assert "entry_fill_id" not in page["trades"][0]                                  # kept out of the 50 KB payload
+    assert [round(t["net_pnl"], 4) for t in (t3, t2, t1)] == [row["net_pnl"] for row in page["trades"]]
+    assert (t1["entry_fill_id"], t1["exit_fill_id"]) == ("paper-00000001", "paper-00000002")
+    assert (t2["entry_fill_id"], t2["exit_fill_id"]) == ("paper-00000003", "paper-00000004")
+    assert (t3["entry_fill_id"], t3["exit_fill_id"]) == ("paper-00000005", "paper-00000007")   # two partial exits
+
+
 def test_trade_rows_carry_sl_tp_fees_slippage_and_judgement(populated: dict[str, Any]) -> None:
     s = make_reader(populated["root"]).snapshot()
     rows = s["trades"]

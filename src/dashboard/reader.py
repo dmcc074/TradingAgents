@@ -178,7 +178,8 @@ class _Open:
 
 def rebuild_trades(fills: Iterable[dict[str, Any]], slippage_frac: float) -> list[dict[str, Any]]:
     """Round-trip trades (flat → flat per symbol), oldest first. Each fill dict carries the FillRecord fields plus
-    ``leg`` and ``decision_id`` of its order. P&L arithmetic mirrors Portfolio.apply_fill exactly."""
+    ``leg`` and ``decision_id`` of its order. P&L arithmetic mirrors Portfolio.apply_fill exactly.
+    ``entry_fill_id`` / ``exit_fill_id`` name the opening fill and the fill that returned it to flat (specs/15 T2)."""
     book: dict[str, _Open] = {}
     out: list[dict[str, Any]] = []
     for f in fills:
@@ -191,7 +192,8 @@ def rebuild_trades(fills: Iterable[dict[str, Any]], slippage_frac: float) -> lis
             if p.trade is None:
                 p.trade = {"symbol": sym, "side": "long" if sgn > 0 else "short", "entry_ts": f["ts"],
                            "decision_id": f.get("decision_id"), "qty": 0.0, "fees": 0.0, "slippage": 0.0,
-                           "gross_pnl": 0.0, "net_pnl": 0.0, "exit_notional": 0.0, "exit_qty": 0.0}
+                           "gross_pnl": 0.0, "net_pnl": 0.0, "exit_notional": 0.0, "exit_qty": 0.0,
+                           "entry_fill_id": f.get("fill_id"), "exit_fill_id": None}
             new_qty = p.qty + sgn * qty
             p.avg_px = (abs(p.qty) * p.avg_px + qty * px) / abs(new_qty)
             p.qty = new_qty
@@ -221,6 +223,7 @@ def rebuild_trades(fills: Iterable[dict[str, Any]], slippage_frac: float) -> lis
         t["exit_leg"] = leg
         if abs(p.qty) < 1e-12:
             t["exit_ts"] = f["ts"]
+            t["exit_fill_id"] = f.get("fill_id")               # the fill that returned the position to flat
             t["exit_px"] = t["exit_notional"] / t["exit_qty"]
             out.append(t)
             book[sym] = _Open()
@@ -371,6 +374,11 @@ class DashboardReader:
         except sqlite3.OperationalError:
             return None
         return row[0] if row else None
+
+    def closed_trades(self, db: sqlite3.Connection) -> list[dict[str, Any]]:
+        """Every round trip of the current account epoch, oldest first, with full precision and fill ids: the same
+        arithmetic as the page, for the trade notifier (specs/15 T2). Not part of the page payload (50 KB budget)."""
+        return self._trades(db)
 
     def _trades(self, db: sqlite3.Connection) -> list[dict[str, Any]]:
         epoch = self._account_epoch(db)

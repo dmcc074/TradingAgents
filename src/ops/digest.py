@@ -15,18 +15,14 @@ printed. --dry-run prints the digest and sends nothing.
 from __future__ import annotations
 
 import argparse
-import http.client
 import json
 import os
 import sqlite3
 import sys
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
-from urllib.parse import urlsplit
 
 from src.common.config import project_root
 from src.dashboard.reader import (
@@ -39,6 +35,7 @@ from src.dashboard.reader import (
     connect_ro,
     load_config,
 )
+from src.ops.ntfy import OPENER as _OPENER, check_url, publish
 from src.review.brier import ece
 
 UTC = timezone.utc
@@ -48,8 +45,6 @@ ATTENTION_MAX, LINE_MAX = 8, 160
 DEFAULT_URL = "http://127.0.0.1:8090"
 DEFAULT_STATE_DIR = "/var/lib/tradingagents/ops"
 OPS_TOPIC = "ta-ops"
-LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
-SEND_TIMEOUT_S = 15
 
 Sender = Callable[[str, str, str, str, str], bool]
 
@@ -246,34 +241,9 @@ def render(inp: DigestInputs) -> str:
 
 
 # ---------------------------------------------------------------- sending
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args: object, **kwargs: object) -> None:   # never carry the token elsewhere
-        return None
-
-
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-
-
-def check_url(url: str) -> str:
-    parts = urlsplit(url)
-    if (parts.scheme == "https" and parts.hostname) or (parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS):
-        return url.rstrip("/")
-    raise ValueError("TA_NTFY_URL must be http://127.0.0.1, http://localhost or https://")
-
-
 def send(url: str, token: str, title: str, text: str, priority: str) -> bool:
-    req = urllib.request.Request(url, data=text.encode("utf-8"), method="POST",
-                                 headers={"Authorization": f"Bearer {token}", "Title": title,
-                                          "Priority": priority, "Tags": "bar_chart"})
-    try:
-        with _OPENER.open(req, timeout=SEND_TIMEOUT_S):
-            return True
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        print(f"ta-digest: send failed: HTTP {exc.code}")
-    except (OSError, ValueError, http.client.HTTPException) as exc:
-        print(f"ta-digest: send failed: {type(exc).__name__}")
-    return False
+    """POST the digest through the shared ntfy client (src/ops/ntfy.py); True only when ntfy accepted it."""
+    return publish(url, token, title, text, priority, tags="bar_chart", log_prefix="ta-digest") == "ok"
 
 
 def _last_sent(marker: Path) -> str | None:
