@@ -153,6 +153,21 @@ def _finite(raw: str) -> float:
 
 def parse_klines(path: Path, interval_s: int) -> list[Kline]:
     """Parse one Binance kline zip. Strictly increasing, interval-aligned rows; gaps allowed (see find_gaps)."""
+    return _parse_klines(path, interval_s, lenient=False)[0]
+
+
+def parse_klines_lenient(path: Path, interval_s: int) -> tuple[list[Kline], int]:
+    """Like parse_klines, but DROPS rows whose interval is truncated, off-grid or backwards, and counts them.
+
+    Older Binance files (verified 2018-2023, 2026-12-07) contain truncated bars at exchange outages and a stretch of
+    off-grid bars in Feb 2018. Dropped rows become gaps (find_gaps) so every window touching them is excluded. Rows
+    are never shifted or patched. Bad prices, duplicates and unreadable rows still raise.
+    """
+    return _parse_klines(path, interval_s, lenient=True)
+
+
+def _parse_klines(path: Path, interval_s: int, *, lenient: bool) -> tuple[list[Kline], int]:
+    dropped = 0
     step_us = interval_s * 1_000_000
     try:
         with zipfile.ZipFile(Path(path)) as z:
@@ -178,6 +193,9 @@ def parse_klines(path: Path, interval_s: int) -> list[Kline]:
         except ValueError as exc:
             raise DataIntegrityError(f"{path}:{lineno}: unparsable row") from exc
         if end_us - open_us != step_us or open_us % step_us:
+            if lenient:
+                dropped += 1
+                continue
             raise DataIntegrityError(f"{path}:{lineno}: interval is not {interval_s}s or not aligned")
         if prev_open is not None and open_us <= prev_open:
             raise DataIntegrityError(f"{path}:{lineno}: open_time not strictly increasing")
@@ -186,7 +204,7 @@ def parse_klines(path: Path, interval_s: int) -> list[Kline]:
         open_ts = epoch + timedelta(microseconds=open_us)
         out.append(Kline(open_ts, open_ts + timedelta(seconds=interval_s), o, h, lo, c, vol, taker, trades))
         prev_open = open_us
-    return out
+    return out, dropped
 
 
 def find_gaps(klines: Sequence[Kline], interval_s: int) -> list[tuple[datetime, datetime]]:

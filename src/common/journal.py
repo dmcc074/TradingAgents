@@ -7,6 +7,7 @@ internally (single small writes); the async API exists so callers in the event l
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,8 +20,11 @@ from specs.schemas import (
     GateResult,
     ModeTransition,
     ReflexDecision,
+    Severity,
     SnapshotEnvelope,
 )
+
+log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 
@@ -149,13 +153,30 @@ class Journal:
                        (record.dedupe_key, bucket, record.kind, record.severity.value, count, first, iso(record.ts),
                         record.model_dump_json()))
         elif isinstance(record, FillRecord):
-            db.execute("INSERT OR REPLACE INTO fills VALUES (?,?,?,?,?)",
-                       (record.fill_id, record.client_order_id, record.symbol, iso(record.ts), record.model_dump_json()))
+            self._write_fill(record)
         elif isinstance(record, ModeTransition):
             db.execute("INSERT INTO mode_transitions(ts, from_mode, to_mode, reason) VALUES (?,?,?,?)",
                        (iso(record.ts), record.from_mode.value, record.to_mode.value, record.reason))
         else:  # pragma: no cover - guarded by the type union
             raise TypeError(f"unsupported journal record {type(record).__name__}")
+
+    def _write_fill(self, record: FillRecord) -> None:
+        """Insert-if-absent (specs/17 D1). Re-writing the same fill is a no-op; a DIFFERENT fill with an existing id
+        keeps the original row and raises a CRITICAL reconciliation escalation instead of silently overwriting it."""
+        raw = record.model_dump_json()
+        row = self.db.execute("SELECT json FROM fills WHERE fill_id = ?", (record.fill_id,)).fetchone()
+        if row is None:
+            self.db.execute("INSERT INTO fills VALUES (?,?,?,?,?)",
+                            (record.fill_id, record.client_order_id, record.symbol, iso(record.ts), raw))
+            return
+        if row[0] == raw:
+            return
+        detail = (f"fill id {record.fill_id} already journaled with different contents; original kept, "
+                  f"new fill NOT recorded ({record.symbol} {record.side} {record.qty} @ {record.price})")
+        log.critical("%s", detail)
+        self.write(EscalationEvent(kind="reconciliation", severity=Severity.CRITICAL, symbol=record.symbol,
+                                   decision_id=None, ts=record.ts, detail=detail,
+                                   dedupe_key="reconciliation:fill_id_conflict"))
 
     # ------------------------------------------------------------------ other tables
     def record_wake(self, symbol: str, as_of_ts: datetime, wake: bool, triggers: Iterable[str]) -> None:

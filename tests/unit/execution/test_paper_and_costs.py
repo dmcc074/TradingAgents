@@ -156,3 +156,34 @@ def test_reconcile_flags_unprotected_positions() -> None:
     view = pf.PortfolioView(equity=1.0, cash=1.0, positions=(pos,), gross_notional=100.0)
     r = rec.reconcile(view, [pos], [])
     assert not r.ok and r.unprotected == ("BTC",)
+
+
+# ----------------------------------------------------------------------------- P1 (specs/17): fill-id seeding
+async def test_seeded_exchange_continues_fill_numbering() -> None:
+    payload = impl("src.execution.payload")
+    px = _paper()
+    px.seed_fill_seq(41)
+    await px.submit(payload.OrderPayload.entry(_auth()))
+    (fill,) = px.drain_fills()
+    assert fill.fill_id == "paper-00000042"
+
+
+def test_seed_never_lowers_the_counter() -> None:
+    px = _paper()
+    px.seed_fill_seq(10)
+    px.seed_fill_seq(3)
+    px.seed_fill_seq(0)
+    assert px.export_state()["fill_seq"] == 10
+
+
+def test_seed_rejects_a_negative_value() -> None:
+    with pytest.raises(ValueError):
+        _paper().seed_fill_seq(-1)
+
+
+async def test_seed_refuses_an_exchange_that_has_traded() -> None:
+    payload = impl("src.execution.payload")
+    px = _paper()
+    await px.submit(payload.OrderPayload.entry(_auth()))
+    with pytest.raises(RuntimeError):
+        px.seed_fill_seq(100)

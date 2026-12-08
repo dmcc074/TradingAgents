@@ -63,6 +63,15 @@ class PaperExchange:
             "resting": [asdict(oo) for oo, _ in self._resting.values()],
         }
 
+    def seed_fill_seq(self, n: int) -> None:
+        """Fresh account on a journal that already holds fills (specs/17 P1): continue fill numbering after ``n`` so
+        fill ids are never reused (fills are keyed on fill_id). Only raises the counter, only on a fresh exchange."""
+        if self._fills or self._pos or self._resting:
+            raise RuntimeError("seed_fill_seq needs a fresh PaperExchange")
+        if int(n) < 0:
+            raise ValueError("fill sequence cannot be negative")
+        self._n = max(self._n, int(n))
+
     def restore_state(self, d: dict[str, Any], *, min_fill_seq: int = 0) -> None:
         """Restore into a FRESH exchange. ``min_fill_seq`` (from the journal) keeps fill ids unique even if the
         saved state predates the last fills (crash window)."""
