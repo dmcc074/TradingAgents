@@ -166,3 +166,32 @@ Nothing in `src/risk/`, `src/execution/`, `src/reflex/`, `config/`, or the thres
    `sudo systemctl start ta-alert@ta-nightly.service.service`. It should arrive on the phone at high priority.
 3. **Acceptance on the real server (H1):** run the new measure 50 times as `ta`. Expect 0–1 results > 500 ms, and
    the trader log shows `min of 7 samples`.
+
+---
+
+# Phase 5: Adversarial review (2026-12-08)
+
+The code-reviewer verdict was "ready after one Important fix". Nothing was Critical. All findings are resolved on
+this branch.
+
+| # | Finding | Resolution |
+|---|---|---|
+| I1 | One reused client means sample 1's round trip includes connection setup. That could bias the minimum, and the E5 probe (a fresh connection per sample) could not show it. | One **unmeasured warm-up** request now goes first. A server probe with connection reuse found no material bias: min-of-7 was +195…+416 ms with or without the warm-up, 0/30 > 500 (§3a). The suggested RTT filter changed nothing there, so it is not added. |
+| M1 | No test or doc for a clock behind the exchange. | Test: beyond 500 ms + max(E5) it always fails; 1000 ms behind fails in > 99 % of draws; 600 ms behind can pass. The limit is stated in the `measure_clock_skew` docstring and §3a. |
+| M2 | H1 test draws samples independently. | Kept. The on-server acceptance (§10.3) stays mandatory and is the real test. |
+| M3 | `run_trader` refusal test did not check that the path is in the message. | Asserted. |
+| M4 | ntfy URL check accepted userinfo, query, fragment and path, so an alert could be misdelivered silently. | All refused (exit 2). Tests added. |
+| M5 | `MAX_BODY` counts characters; multibyte logs could exceed ntfy's 4096-byte limit. | ntfy body capped at 4000 bytes, cut on a character boundary. |
+| M6 | README recipe put a password on the sudo command line, and `tee -a` could create a world-readable `ops.env`. | The password is now typed at the prompt. The recipe refuses without an existing `ops.env`, replaces the key in place, and keeps the file at 0600, owner `ta`. |
+| M7 | Preflight said "min of 7" even when fewer samples succeeded. | `measure_clock_skew` returns `SkewMeasurement(skew_ms, used, samples)`; the message is `min of k/7 samples`. |
+
+## 3a. Server measurements behind A (dmccserver; chrony offset under 1 ms throughout)
+
+| Probe | Single samples > 500 ms | min-of-7 (range) | min-of-7 > 500 ms |
+|---|---|---|---|
+| E5 (new connection per sample, 0.3 s gap) | 17/40 | n/a | n/a |
+| Cold connections, 0.5 s gap, 30 checks | 89/210 | +121 … +396 | 0/30 |
+| Reused connection, warm-up + 0.5 s gap, 30 checks | 105/210 | +195 … +416 | 0/30 |
+
+Residual masking for a clock behind the exchange is the min-of-7 itself (+121 … +416 ms here). Such a clock is
+caught only beyond about 620–920 ms behind. A clock ahead is caught from 500 ms.

@@ -82,3 +82,4 @@ def test_run_trader_refuses_with_exit_2_before_opening_the_journal(
     assert code == 2
     crit = [r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL]
     assert len(crit) == 1 and "refusing to start" in crit[0] and "TA_DATA_DIR" in crit[0]
+    assert str(tmp_path / "data") in crit[0]                  # M3: the line names the path

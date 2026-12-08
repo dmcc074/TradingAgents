@@ -75,21 +75,39 @@ def data_dir_problem(path: Path) -> str | None:
     return None
 
 
-async def measure_clock_skew_ms(info_url: str = INFO_URL, coin: str = "BTC", *, samples: int = SKEW_SAMPLES,
-                                min_ok: int = SKEW_MIN_OK, gap_s: float = SKEW_GAP_S,
-                                post: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
-                                now: Callable[[], float] = time.time,
-                                sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep) -> float:
-    """Local clock minus exchange clock (ms): the minimum over ``samples`` l2Book requests (specs/18 A).
+@dataclass(frozen=True)
+class SkewMeasurement:
+    skew_ms: float          # local minus exchange, the minimum over the good samples
+    used: int               # good samples
+    samples: int            # samples attempted
+
+
+async def measure_clock_skew(info_url: str = INFO_URL, coin: str = "BTC", *, samples: int = SKEW_SAMPLES,
+                             min_ok: int = SKEW_MIN_OK, gap_s: float = SKEW_GAP_S, warmup: bool = True,
+                             post: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
+                             now: Callable[[], float] = time.time,
+                             sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep) -> SkewMeasurement:
+    """Local clock minus exchange clock: the minimum over ``samples`` l2Book requests (specs/18 A).
 
     Each sample is local mid-round-trip minus the book's ``time``. That time is the last book update and is never
-    in the future, so a single sample reads ahead by a few hundred ms even with a perfect clock. The minimum is
-    the estimate closest to the true offset. Fewer than ``min_ok`` good samples raises (fail closed)."""
-    async def run(do_post: Callable[[dict[str, Any]], Awaitable[Any]]) -> float:
+    in the future, so a single sample reads ahead by a few hundred ms even with a perfect clock (server probe
+    2026-12-08: +176..+864 ms). The minimum is the estimate closest to the true offset (+121..+416 ms on the same
+    server). One unmeasured warm-up request goes first, so no sample's round trip includes connection setup.
+    Fewer than ``min_ok`` good samples raises (fail closed).
+
+    Known limit: the residual lag (the minimum; +121..+416 ms on that server) still hides part of a clock running
+    BEHIND the exchange: it is caught only beyond 500 ms + residual (~620-920 ms there). A clock 500 ms or more
+    AHEAD always fails."""
+    async def run(do_post: Callable[[dict[str, Any]], Awaitable[Any]]) -> SkewMeasurement:
+        if warmup:
+            try:
+                await do_post({"type": "l2Book", "coin": coin})
+            except Exception:  # noqa: BLE001 - the measured samples decide; a failed warm-up is not itself fatal
+                pass
         skews: list[float] = []
         last_err: Exception | None = None
         for i in range(samples):
-            if i:
+            if i or warmup:
                 await sleep(gap_s)
             try:
                 t0 = now()
@@ -102,7 +120,7 @@ async def measure_clock_skew_ms(info_url: str = INFO_URL, coin: str = "BTC", *, 
             skews.append((t0 + t1) / 2 * 1000 - exch_ms)
         if len(skews) < min_ok:
             raise RuntimeError(f"clock skew: only {len(skews)}/{samples} samples succeeded (last error: {last_err!r})")
-        return min(skews)
+        return SkewMeasurement(min(skews), len(skews), samples)
 
     if post is not None:
         return await run(post)
@@ -115,6 +133,11 @@ async def measure_clock_skew_ms(info_url: str = INFO_URL, coin: str = "BTC", *, 
             return r.json()
 
         return await run(http_post)
+
+
+async def measure_clock_skew_ms(**kwargs: Any) -> float:
+    """``measure_clock_skew`` as a plain number, for ClockSkewMonitor."""
+    return (await measure_clock_skew(**kwargs)).skew_ms
 
 
 async def run_preflight(settings: Settings, *, jev_client: Any | None = None, network: bool = True) -> PreflightReport:
@@ -150,9 +173,10 @@ async def run_preflight(settings: Settings, *, jev_client: Any | None = None, ne
         checks.append(Check("tls", all(tls.values()), ", ".join(f"{u}: {'ok' if v else 'FAILED'}"
                                                                for u, v in tls.items()), critical=False))
         try:
-            skew = await measure_clock_skew_ms()
+            m = await measure_clock_skew()
+            skew = m.skew_ms
             ok = abs(skew) <= MAX_SKEW_MS
-            checks.append(Check("clock_skew", ok, f"local - exchange = {skew:+.0f} ms (min of {SKEW_SAMPLES} samples)"
+            checks.append(Check("clock_skew", ok, f"local - exchange = {skew:+.0f} ms (min of {m.used}/{m.samples} samples)"
                                 + ("" if ok else " (> 500 ms: resync the system clock; trader runs DEGRADED "
                                                   "until the periodic check sees it fixed)")))
         except Exception as exc:  # noqa: BLE001

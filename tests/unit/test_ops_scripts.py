@@ -190,7 +190,11 @@ def test_alert_ntfy_request_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     assert {"ProxyHandler", "_NoRedirect"} <= handlers
 
 
-@pytest.mark.parametrize("base", ["http://evil.example", "http://10.0.0.5:8090", "ftp://127.0.0.1", "nonsense"])
+@pytest.mark.parametrize("base", ["http://evil.example", "http://10.0.0.5:8090", "ftp://127.0.0.1", "nonsense",
+                                  # M4 (Phase 5): userinfo, query, fragment or a path would misdeliver silently
+                                  "http://evil.com@localhost:8090", "http://user:pw@127.0.0.1:8090",
+                                  "http://127.0.0.1:8090?x=1", "http://127.0.0.1:8090#f",
+                                  "http://127.0.0.1:8090/ta-cmd", "https://box.ts.net/sub/path"])
 def test_alert_ntfy_url_must_be_loopback_http_or_https(monkeypatch: pytest.MonkeyPatch, base: str) -> None:
     al, calls = _alert_with_fakes(monkeypatch)
     assert al.main(["ta-trader.service"], env={"TA_ALERT_TOKEN": TOKEN, "TA_NTFY_URL": base}) == 2
@@ -199,9 +203,35 @@ def test_alert_ntfy_url_must_be_loopback_http_or_https(monkeypatch: pytest.Monke
 
 def test_alert_ntfy_https_and_localhost_are_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
     al, calls = _alert_with_fakes(monkeypatch)
-    for base in ("https://box.tail1234.ts.net", "http://localhost:8090/"):
+    for base in ("https://box.tail1234.ts.net", "http://localhost:8090/", "http://127.0.0.1:8090"):
         assert al.main(["ta-trader.service"], env={"TA_ALERT_TOKEN": TOKEN, "TA_NTFY_URL": base}) == 0
-    assert [c[1] for c in calls] == ["https://box.tail1234.ts.net", "http://localhost:8090"]
+    assert [c[1] for c in calls] == ["https://box.tail1234.ts.net", "http://localhost:8090", "http://127.0.0.1:8090"]
+
+
+def test_alert_ntfy_body_fits_ntfy_message_limit_in_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M5 (Phase 5): MAX_BODY counts characters; multibyte logs (the trader logs '±') must still fit ntfy's
+    4096-byte message limit, cut on a character boundary."""
+    al = _load("ta_alert")
+    seen: list = []
+
+    class FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class FakeOpener:
+        def open(self, req, timeout=None):
+            seen.append(req)
+            return FakeResp()
+
+    monkeypatch.setattr(al, "_OPENER", FakeOpener())
+    al.post_ntfy("http://127.0.0.1:8090", "ta-ops", TOKEN, "t", "±" * al.MAX_BODY)
+    assert len(seen[0].data) <= al.NTFY_MAX_BYTES < 4096
+    seen[0].data.decode("utf-8")                              # no split character
 
 
 @pytest.mark.parametrize("topic", ["ta ops", "../ta-cmd", "ta-ops/x", "", "x" * 65])
@@ -469,6 +499,9 @@ def test_readme_documents_the_alert_ntfy_channel() -> None:
     assert "TA_ALERT_TOKEN" in readme
     assert "ntfy access ta-alert ta-ops wo" in readme             # write-only on its topic, nothing else
     assert "ntfy token add --label=alert ta-alert" in readme
+    # M6 (Phase 5): no password on the sudo command line (sudo logs it); never create ops.env world-readable
+    recipe = readme[readme.index("Failure alerts to the phone"):readme.index("Journal backups")]
+    assert "NTFY_PASSWORD" not in recipe and "test -f /etc/tradingagents/ops.env" in recipe
 
 
 def test_relative_paths_are_marked_dev_only() -> None:

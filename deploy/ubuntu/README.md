@@ -47,11 +47,13 @@ These need only the system `python3` (stdlib) and read optional settings from `/
   for those with `--status` / the dashboard. Test: `sudo systemctl start ta-alert@ta-nightly.service.service`.
 
   Failure alerts to the phone (specs/18; needs the ntfy server from "Phone kill + daily digest" below). The `ta-alert`
-  user's password is never used: it authenticates with its token only.
+  user's password is never used (it authenticates with its token only): type any long random one at the prompt.
+  The third line replaces the empty `TA_ALERT_TOKEN=` from the example and keeps `ops.env` at 0600, owner `ta`; it
+  refuses if `ops.env` does not exist yet (create it first with the `install -m 0600` line above).
 
-      sudo NTFY_PASSWORD="$(openssl rand -hex 24)" ntfy user add ta-alert
+      sudo ntfy user add ta-alert
       sudo ntfy access ta-alert ta-ops wo             # it may only WRITE the ops topic the phone already reads
-      T=$(sudo ntfy token add --label=alert ta-alert | grep -o 'tk_[A-Za-z0-9]*') && echo "TA_ALERT_TOKEN=$T" | sudo tee -a /etc/tradingagents/ops.env >/dev/null && unset T
+      sudo test -f /etc/tradingagents/ops.env && T=$(sudo ntfy token add --label=alert ta-alert | grep -o 'tk_[A-Za-z0-9]*') && sudo sed -i '/^TA_ALERT_TOKEN=/d' /etc/tradingagents/ops.env && echo "TA_ALERT_TOKEN=$T" | sudo tee -a /etc/tradingagents/ops.env >/dev/null; unset T
       sudo systemctl start ta-alert@ta-nightly.service.service    # test: "ta-nightly.service FAILED" on the phone
       journalctl -u 'ta-alert@*' -n 3 --no-pager                  # "ntfy topic ta-ops sent (HTTP 200)"
 - **Journal backups.** `ta-backup.timer` runs at 01:15 UTC. It makes an online SQLite backup of `journal.sqlite3`

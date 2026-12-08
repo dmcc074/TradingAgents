@@ -33,6 +33,7 @@ DEFAULT_NTFY_URL = "http://127.0.0.1:8090"
 DEFAULT_TOPIC = "ta-ops"
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
 TOPIC_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+NTFY_MAX_BYTES = 4000   # ntfy's message limit is 4096 bytes; MAX_BODY counts characters, logs can be multibyte
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -79,10 +80,16 @@ def post(url: str, message: str, fmt: str) -> int:
 
 
 def check_ntfy_url(url: str) -> str:
-    parts = urlsplit(url.strip())
-    if (parts.scheme == "https" and parts.hostname) or (parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS):
-        return url.strip().rstrip("/")
-    raise ValueError("TA_NTFY_URL must be http://127.0.0.1, http://localhost or https://")
+    """https://host[:port] or http://127.0.0.1|localhost[:port]; no userinfo, path, query or fragment, which would
+    otherwise misdeliver the alert silently."""
+    url = url.strip().rstrip("/")
+    parts = urlsplit(url)
+    plain = not (parts.username or parts.password or "@" in parts.netloc or "\\" in url
+                 or parts.path or parts.query or parts.fragment)
+    if plain and ((parts.scheme == "https" and parts.hostname)
+                  or (parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS)):
+        return url
+    raise ValueError("TA_NTFY_URL must be http://127.0.0.1[:port], http://localhost[:port] or https://host[:port]")
 
 
 def check_topic(topic: str) -> str:
@@ -97,7 +104,8 @@ def ascii_title(title: str) -> str:
 
 
 def post_ntfy(base: str, topic: str, token: str, title: str, message: str) -> int:
-    req = urllib.request.Request(f"{base}/{topic}", data=message.encode("utf-8"), method="POST",
+    data = message.encode("utf-8")[:NTFY_MAX_BYTES].decode("utf-8", "ignore").encode("utf-8")
+    req = urllib.request.Request(f"{base}/{topic}", data=data, method="POST",
                                  headers={"Authorization": f"Bearer {token}", "Title": ascii_title(title),
                                           "Priority": "high", "Tags": "rotating_light"})
     with _OPENER.open(req, timeout=TIMEOUT_S) as resp:
